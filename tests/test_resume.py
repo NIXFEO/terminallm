@@ -1202,6 +1202,9 @@ def test_the_last_occasion_to_save_what_is_owed_is_on_leaving(make_client, tmp_p
     said_ = shown(capsys)
     assert said_.count("Could not save the conversation") == 2 and said_.endswith("✓ Session saved.")
     assert len(memory.list_conversations(workdir)) == 1
+    # What was said is recorded in both sessions: the record of a session does not wait for that save.
+    recorded = [[m["content"] for m in s["messages"]] for s in memory._load(memory._sessions_file())]
+    assert recorded == [["hello", "Hello."], ["something else", "Hello."]]
 
 
 def test_the_closing_line_promises_nothing_when_the_save_owed_on_leaving_held_nothing_new(
@@ -1220,7 +1223,9 @@ def test_the_closing_line_promises_nothing_when_the_save_owed_on_leaving_held_no
     script = [([{"text": "a summary"}], "end_turn")]
     assert interactive(monkeypatch, make_client, script, "/resume 2", resume=False) == 0
     said_ = shown(capsys)
-    assert "Continuing: the older subject (2 messages)." in said_ and said_.endswith("✓ Session saved.")
+    assert "Continuing: the older subject (2 messages)." in said_ and "Could not save the conversation" in said_
+    # Nothing was said, so no session is saved; and nothing says that --continue goes on with it.
+    assert "terminallm --continue" not in said_ and "Session saved" not in said_ and "Nothing was said" not in said_
     assert ids(workdir) == ["bbbbbbbb", "aaaaaaaa"]  # what --continue opens is not what was on screen
 
 
@@ -1591,11 +1596,17 @@ class Typed:
 
 def interactive(monkeypatch, make_client, script, *typed: str, **options) -> int:
     """run_interactive in the current folder, with a model that answers from `script`."""
-    client, _ = make_client(script)
+    return interactive_and_asked(monkeypatch, make_client, script, *typed, **options)[0]
+
+
+def interactive_and_asked(monkeypatch, make_client, script, *typed: str, **options) -> tuple[int, list]:
+    """The same, with what the model was asked during the session, the summary at its end included."""
+    settings = options.pop("settings", {})
+    client, runtime = make_client(script)
     client.check_credentials = lambda: (True, "test credentials")
     monkeypatch.setattr(cli, "BedrockClient", lambda cfg: client)
     monkeypatch.setattr(ui, "get_prompt_session", lambda completer, **how: Typed(*typed))
-    return cli.run_interactive(dict(DEFAULT_CONFIG), {}, **options)
+    return cli.run_interactive(dict(DEFAULT_CONFIG, **settings), {}, **options), runtime.requests
 
 
 def test_starting_with_resume_shows_the_list_and_continues_the_one_chosen(make_client, tmp_path, monkeypatch, capsys):
@@ -1626,14 +1637,177 @@ def test_a_conversation_chosen_and_left_without_a_word_is_the_one_continue_goes_
     memory.save_conversation(workdir, "bbbbbbbb", said("the release notes", "Here."))
     monkeypatch.setattr(ui, "ask_conversation", lambda: 2)
 
-    assert interactive(monkeypatch, make_client, [([{"text": "a summary"}], "end_turn")], pick=True, resume=False) == 0
-    assert "terminallm --continue" in shown(capsys)
+    status, asked = interactive_and_asked(
+        monkeypatch, make_client, [([{"text": "a summary"}], "end_turn")], pick=True, resume=False,
+    )
+    said_ = shown(capsys)
+    assert status == 0 and "Nothing was said in this conversation: nothing new to save." in said_
+    assert "terminallm --continue" in said_
     again, _ = state_in(tmp_path, make_client, ANSWERS, resume=True)
     assert again.conversation_id == "aaaaaaaa" and texts(again.agent.messages) == ["the parser", "Done."]
-    # With nothing else said, it is what the session is recorded as, like after --continue.
+    # With nothing said, the session leaves no record and the model is asked for no summary.
+    assert asked == [] and "Saving session" not in said_
+    assert memory._load(memory._sessions_file()) == [] and memory.build_memory_context(workdir) == ""
+
+
+def nothing_recorded(workdir: str) -> bool:
+    return memory._load(memory._sessions_file()) == [] and memory.build_memory_context(workdir) == ""
+
+
+def test_a_session_that_only_continues_a_conversation_leaves_no_record(make_client, tmp_path, monkeypatch, capsys):
+    """`terminallm --continue`, a look, and out: nothing is saved again, and the model is not asked
+    for a summary, whether or not an earlier session recorded the conversation."""
+    monkeypatch.chdir(tmp_path)
+    workdir = str(tmp_path.resolve())
+    memory.save_conversation(workdir, "aaaaaaaa", said("the parser", "Done."))
+    kept = memory._conversation_file(workdir, "aaaaaaaa")
+    before = kept.read_bytes()
+
+    script = [([{"text": "a summary"}], "end_turn")]  # never asked for
+    status, asked = interactive_and_asked(monkeypatch, make_client, script, resume=True)
+    said_ = shown(capsys)
+    assert status == 0 and "Continuing the last conversation (2 messages)." in said_
+    assert said_.endswith(
+        "Nothing was said in this conversation: nothing new to save. Continue it later with: terminallm --continue "
+        "(or --resume to choose among the conversations of this folder)"
+    )
+    assert asked == [] and "Saving session" not in said_ and "Session saved" not in said_
+    assert nothing_recorded(workdir) and kept.read_bytes() == before and ids(workdir) == ["aaaaaaaa"]
+    # The same when an earlier session recorded the conversation: a word is said in it and that session
+    # ends (one session and one summary on record), then `terminallm --continue` and out once more.
+    script = [([{"text": "They pass."}], "end_turn"), ([{"text": "a summary"}], "end_turn")]
+    assert interactive(monkeypatch, make_client, script, "and the tests?", resume=True) == 0
+    recorded = memory._sessions_file().read_bytes(), memory._long_term_file().read_bytes()
+    assert len(memory._load(memory._sessions_file())) == 1 and "a summary" in memory.build_memory_context(workdir)
+    before = kept.read_bytes()
+    shown(capsys)
+    status, asked = interactive_and_asked(
+        monkeypatch, make_client, [([{"text": "once more"}], "end_turn")], resume=True,
+    )
+    said_ = shown(capsys)
+    assert status == 0 and asked == [] and "Saving session" not in said_ and "Session saved" not in said_
+    assert "Nothing was said in this conversation: nothing new to save." in said_
+    assert (memory._sessions_file().read_bytes(), memory._long_term_file().read_bytes()) == recorded
+    assert kept.read_bytes() == before
+
+
+def test_commands_typed_in_a_continued_conversation_are_not_something_said(make_client, tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    workdir = str(tmp_path.resolve())
+    memory.save_conversation(workdir, "aaaaaaaa", said("the parser", "Done."))
+    status, asked = interactive_and_asked(monkeypatch, make_client, [], "/usage", "/permissions", "/exit", resume=True)
+    assert status == 0 and asked == []
+    assert "Nothing was said in this conversation: nothing new to save." in shown(capsys)
+    assert nothing_recorded(workdir)
+
+
+def test_a_word_said_in_a_continued_conversation_is_recorded_with_what_came_before(
+    make_client, tmp_path, monkeypatch, capsys,
+):
+    monkeypatch.chdir(tmp_path)
+    workdir = str(tmp_path.resolve())
+    memory.save_conversation(workdir, "aaaaaaaa", said("the parser", "Done."))
+    script = [([{"text": "They pass."}], "end_turn"), ([{"text": "a summary"}], "end_turn")]
+    status, asked = interactive_and_asked(monkeypatch, make_client, script, "and the tests?", resume=True)
+    said_ = shown(capsys)
+    assert status == 0 and len(asked) == 2 and "Nothing was said" not in said_
+    assert "Session saved. Continue it later with: terminallm --continue" in said_
     recorded = memory._load(memory._sessions_file())[-1]
-    assert [m["content"] for m in recorded["messages"]] == ["the parser", "Done."]
-    assert recorded["summary"] == "a summary"
+    assert [m["content"] for m in recorded["messages"]] == ["the parser", "Done.", "and the tests?", "They pass."]
+    assert recorded["summary"] == "a summary" and "a summary" in memory.build_memory_context(workdir)
+
+
+def test_what_was_said_before_another_conversation_was_only_looked_at_is_recorded_at_the_end(
+    make_client, tmp_path, monkeypatch, capsys,
+):
+    """The conversation on screen at the end is one in which nothing was said: the session is saved all the same."""
+    monkeypatch.chdir(tmp_path)
+    workdir = str(tmp_path.resolve())
+    memory.save_conversation(workdir, "bbbbbbbb", said("yesterday's subject", "yes"))
+    script = [([{"text": "Done."}], "end_turn"), ([{"text": "a summary"}], "end_turn")]
+    status, asked = interactive_and_asked(monkeypatch, make_client, script, "today's work", "/resume 2", resume=False)
+    said_ = shown(capsys)
+    assert status == 0 and len(asked) == 2 and "Continuing: yesterday's subject (2 messages)." in said_
+    assert "Nothing was said" not in said_ and "Session saved. Continue it later with: terminallm --continue" in said_
+    recorded = memory._load(memory._sessions_file())[-1]
+    assert [m["content"] for m in recorded["messages"]] == ["today's work", "Done."]
+    assert recorded["summary"] == "a summary" and "a summary" in memory.build_memory_context(workdir)
+
+
+def test_a_session_with_nothing_continued_and_nothing_said_says_nothing_on_leaving(
+    make_client, tmp_path, monkeypatch, capsys,
+):
+    monkeypatch.chdir(tmp_path)
+    status, asked = interactive_and_asked(monkeypatch, make_client, [], resume=False)
+    said_ = shown(capsys)
+    assert status == 0 and asked == [] and "Type /help for commands, or start writing." in said_
+    assert "Saving session" not in said_ and "Session saved" not in said_ and "Nothing was said" not in said_
+    assert nothing_recorded(str(tmp_path.resolve()))
+
+
+def test_a_continued_conversation_that_was_cleared_says_nothing_on_leaving(make_client, tmp_path, monkeypatch, capsys):
+    """Nothing is on screen any more, and nothing is left for --continue to open."""
+    monkeypatch.chdir(tmp_path)
+    workdir = str(tmp_path.resolve())
+    memory.save_conversation(workdir, "aaaaaaaa", said("the parser", "Done."))
+    status, asked = interactive_and_asked(monkeypatch, make_client, [], "/clear", resume=True)
+    said_ = shown(capsys)
+    assert status == 0 and asked == [] and "Conversation cleared." in said_
+    assert "Saving session" not in said_ and "Session saved" not in said_ and "Nothing was said" not in said_
+    assert nothing_recorded(workdir) and ids(workdir) == []
+
+
+def test_with_memory_disabled_a_session_says_nothing_about_saving(make_client, tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    workdir = str(tmp_path.resolve())
+    script = [([{"text": "Hello."}], "end_turn")]
+    status, asked = interactive_and_asked(
+        monkeypatch, make_client, script, "hello", resume=False, settings={"memory_enabled": False},
+    )
+    said_ = shown(capsys)
+    assert status == 0 and len(asked) == 1 and "Hello." in said_
+    assert "Saving session" not in said_ and "Session saved" not in said_ and "Nothing was said" not in said_
+    assert nothing_recorded(workdir)
+    # A conversation saved before memory was turned off can still be continued. Left without a word,
+    # it is the one session the line about nothing said could be printed for: it is not.
+    memory.save_conversation(workdir, "aaaaaaaa", said("the parser", "Done."))
+    status, asked = interactive_and_asked(
+        monkeypatch, make_client, [], resume=True, settings={"memory_enabled": False},
+    )
+    said_ = shown(capsys)
+    assert status == 0 and asked == [] and "Continuing the last conversation (2 messages)." in said_
+    assert "Saving session" not in said_ and "Session saved" not in said_ and "Nothing was said" not in said_
+    assert nothing_recorded(workdir) and ids(workdir) == ["aaaaaaaa"]
+    # A conversation left with /resume after something was said in it is part of what the session holds:
+    # with memory disabled nothing is said about saving then either.
+    status, asked = interactive_and_asked(
+        monkeypatch, make_client, script, "hello", "/resume 1", resume=False, settings={"memory_enabled": False},
+    )
+    said_ = shown(capsys)
+    assert status == 0 and len(asked) == 1 and "Continuing: the parser (2 messages)." in said_
+    assert "Saving session" not in said_ and "Session saved" not in said_ and "Nothing was said" not in said_
+    assert nothing_recorded(workdir) and ids(workdir) == ["aaaaaaaa"]
+
+
+def test_saving_a_session_in_which_a_conversation_was_only_continued_asks_the_model_nothing(make_client, tmp_path):
+    workdir = str(tmp_path.resolve())
+    memory.save_conversation(workdir, "aaaaaaaa", said("the parser", "Done."))
+    state, runtime = state_in(tmp_path, make_client, ANSWERS, resume=True)
+    assert texts(state.agent.messages) == ["the parser", "Done."] and state.said_here is False
+    assert state.save_session(summarize=True) is None
+    assert runtime.requests == [] and nothing_recorded(workdir)
+    # Once something is said there, the whole of it is the session's work.
+    cli.send("and the tests?", state, EVENTS)
+    assert state.save_session(summarize=True) is None and len(runtime.requests) == 2
+    recorded = memory._load(memory._sessions_file())[-1]
+    assert [m["content"] for m in recorded["messages"]] == ["the parser", "Done.", "and the tests?", "answer 1"]
+    assert recorded["summary"] == "answer 2"
+    # A session that then only continues it has nothing to save either, though a session has recorded it.
+    on_record = memory._sessions_file().read_bytes(), memory._long_term_file().read_bytes()
+    again, asked_again = state_in(tmp_path, make_client, ANSWERS, resume=True)
+    assert texts(again.agent.messages)[-2:] == ["and the tests?", "answer 1"] and again.said_here is False
+    assert again.save_session(summarize=True) is None and asked_again.requests == []
+    assert (memory._sessions_file().read_bytes(), memory._long_term_file().read_bytes()) == on_record
 
 
 def test_a_conversation_of_one_message_is_counted_in_the_singular(make_client, tmp_path, monkeypatch, capsys):
