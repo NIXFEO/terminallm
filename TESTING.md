@@ -33,6 +33,7 @@ terminallm
 | `/usage` | Token counts and current context size |
 | Ask for a long essay, press Ctrl+C mid-answer | "Interrupted", prompt returns, next message works |
 | `/exit`, then `terminallm --continue` | "Continuing the last conversation"; it remembers the code word |
+| `/exit`, then `terminallm --continue` once more and `/exit` at once, without a message | At the second `/exit`: `Nothing was said in this conversation: nothing new to save.` and how to continue later; no `Saving session...`, and the model is not called. `/history` in a later session has no line for that session |
 | A second session in the same folder with one message, `/exit`, then `terminallm --resume` | A numbered list of the two conversations, the most recent first, with how each started; typing `2` continues the older one |
 | `/resume` in that session, then Enter | The list again, the conversation in progress marked; "Nothing changed." |
 | `/resume clear`, then `/resume` | The other conversation is forgotten; only the one in progress is listed |

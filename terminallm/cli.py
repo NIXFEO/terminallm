@@ -401,13 +401,15 @@ class AppState:
     def save_session(self, summarize: bool) -> Optional[str]:
         """Persist the session. Returns a warning message if the summary failed."""
         # What the session was about: the conversations left with /resume after
-        # something was said in them, each one once, then the one in progress. A
-        # conversation that was only continued, with nothing said, is not this
-        # session's work, unless there is nothing else (as --continue has always done).
+        # something was said in them, each one once, then the one in progress when
+        # something was said in it. A conversation that was only continued, with
+        # nothing said, is not this session's work: when there is nothing else the
+        # session leaves no record, and no summary is asked of the model, whether
+        # or not an earlier session recorded that conversation.
         # (Two conversations that were one until another session continued it are
         # two here as well: the beginning they share is recorded with each.)
         said = [message for messages in self.left.values() for message in messages]
-        if self.said_here or not said:
+        if self.said_here:
             said += self.agent.messages
         if not said or not self.memory_enabled:
             return None
@@ -990,7 +992,18 @@ def run_interactive(
     finally:
         if state.unsaved:
             state.checkpoint()  # a save is owed to the conversation on screen: the last occasion
-        if (state.agent.messages or state.left) and state.memory_enabled:
+        if not state.memory_enabled:
+            pass  # nothing is kept of a session
+        elif not (state.said_here or state.left):
+            # Nothing was said: the session leaves no record. The conversation on screen is on
+            # disk as it is here, unless the save owed to it failed (said just above).
+            if state.agent.messages and not state.unsaved:
+                ui.print_rule()
+                ui.print_info(
+                    "Nothing was said in this conversation: nothing new to save. Continue it later with: "
+                    "terminallm --continue (or --resume to choose among the conversations of this folder)"
+                )
+        else:
             ui.print_rule()
             ui.print_info("Saving session...")
             try:
