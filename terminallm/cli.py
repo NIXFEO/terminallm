@@ -117,6 +117,7 @@ class AppState:
         )
         self.agent.compact_threshold = int(self.cfg.get("compact_threshold") or 0)
         self.session = memory.new_session(str(self.workdir))
+        self.recording = False  # an interactive session is recorded as it goes; the print mode records none
         self.memory_context = memory.build_memory_context(str(self.workdir)) if self.memory_enabled else ""
         # The conversation in progress is saved under an id of its own, so that
         # several of them can be kept for this folder (--continue, /resume).
@@ -398,19 +399,42 @@ class AppState:
             )
             self.undo_note = f"{self.undo_note}\n{theirs}".strip()
 
-    def save_session(self, summarize: bool) -> Optional[str]:
-        """Persist the session. Returns a warning message if the summary failed."""
-        # What the session was about: the conversations left with /resume after
-        # something was said in them, each one once, then the one in progress when
-        # something was said in it. A conversation that was only continued, with
-        # nothing said, is not this session's work: when there is nothing else the
-        # session leaves no record, and no summary is asked of the model, whether
-        # or not an earlier session recorded that conversation.
-        # (Two conversations that were one until another session continued it are
-        # two here as well: the beginning they share is recorded with each.)
+    def _said(self) -> list[dict]:
+        """What the session was about: the conversations left with /resume after
+        something was said in them, each one once, then the one in progress when
+        something was said in it. A conversation that was only continued, with
+        nothing said, is not this session's work: when there is nothing else the
+        session leaves no record, and no summary is asked of the model, whether
+        or not an earlier session recorded that conversation.
+        (Two conversations that were one until another session continued it are
+        two here as well: the beginning they share is recorded with each.)"""
         said = [message for messages in self.left.values() for message in messages]
         if self.said_here:
             said += self.agent.messages
+        return said
+
+    def record_session(self) -> None:
+        """Keep in the project's memory what was said in this session so far, with
+        no summary. A session that never reaches its end (its terminal was
+        closed, the machine stopped) is then not lost from it: the summary is
+        what comes with the end (save_session). When nothing said is left, after
+        /clear, the record goes too. Like the save for --continue, a record that
+        cannot be written, read or encoded does not stop the session: it is
+        tried again at the next turn that is kept, and when the session ends."""
+        if not (self.recording and self.memory_enabled):
+            return
+        try:
+            said = self._said()
+            if said:
+                memory.keep_session(self.session, said)
+            else:
+                memory.drop_session(self.session["id"])
+        except (OSError, ValueError, TypeError, RecursionError):
+            pass  # what the save for --continue takes too: see checkpoint
+
+    def save_session(self, summarize: bool) -> Optional[str]:
+        """Persist the session. Returns a warning message if the summary failed."""
+        said = self._said()
         if not said or not self.memory_enabled:
             return None
         summary, warning = None, None
@@ -595,6 +619,8 @@ def send(
             state.checkpoint()
             if kept and state.unsaved:
                 state.unsaved_words = True
+        if kept:
+            state.record_session()  # the session is in the project's memory from its first turn on
         show_client_notices(state)
     if result is None:
         return None
@@ -636,6 +662,7 @@ def handle_command(cmd: str, state: AppState, events: AgentEvents) -> bool:
         if not state.persist_resume or memory.conversation_mark(str(state.workdir), state.conversation_id) is None:
             state.toolbox.changes.rename_owner(state.conversation_id, DROPPED)
         state.new_conversation()
+        state.record_session()  # what was cleared is no longer what the session is recorded as
         ui.print_info("Conversation cleared.")
 
     elif verb == "/compact":
@@ -754,7 +781,7 @@ def handle_command(cmd: str, state: AppState, events: AgentEvents) -> bool:
             ui.print_info("No memory for this project yet.")
 
     elif verb == "/history":
-        ui.print_history_table(memory.format_history_display(str(state.workdir)))
+        ui.print_history_table(memory.format_history_display(str(state.workdir), current=state.session["id"]))
 
     elif verb == "/file":
         if not rest:
@@ -925,6 +952,7 @@ def run_interactive(
     """`resume` continues the last conversation of the folder; `pick` shows the saved ones and asks which."""
     permissions = Permissions(prompt=ui.ask_permission, store=PermissionStore(Path.cwd()))
     state = AppState(saved_cfg, overrides, Path.cwd(), permissions, resume=resume and not pick, plan=plan)
+    state.recording = True
     state.toolbox.on_todos = ui.print_todos
     state.sub_events = ui.SubagentEvents()
     events = ui.TerminalEvents()
@@ -997,6 +1025,7 @@ def run_interactive(
         elif not (state.said_here or state.left):
             # Nothing was said: the session leaves no record. The conversation on screen is on
             # disk as it is here, unless the save owed to it failed (said just above).
+            state.record_session()  # a record that /clear could not remove goes now: the last occasion
             if state.agent.messages and not state.unsaved:
                 ui.print_rule()
                 ui.print_info(

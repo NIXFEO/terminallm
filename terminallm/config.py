@@ -8,6 +8,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import secrets
+import time
 from pathlib import Path
 
 DEFAULT_MODEL = "us.amazon.ergo-1.0"
@@ -68,7 +71,39 @@ def save_config(cfg: dict) -> None:
     write_json_atomic(config_file(), data)
 
 
+STALE_AFTER = 600  # seconds: no write takes that long, so a temporary file that old was left by one that was cut short
+
+
+def _remove_stale_temporaries(path: Path) -> None:
+    """Remove what a write of this file left beside it when the program was ended in
+    the middle of it (a closed terminal, a machine that stopped):
+    `<file>.<pid>.<8 hex>.tmp`, and the `<file>.tmp` of the versions before 0.19.3.
+    Only those old enough that no write can still be at work on them."""
+    left = re.compile(re.escape(path.name) + r"(\.\d+\.[0-9a-f]{8})?\.tmp")
+    try:
+        found = [entry for entry in path.parent.iterdir() if left.fullmatch(entry.name)]
+    except OSError:
+        return
+    for entry in found:
+        try:
+            if time.time() - entry.stat().st_mtime > STALE_AFTER:
+                entry.unlink()
+        except OSError:
+            pass  # on Windows, a file another program has open: the next write tries again
+
+
 def write_json_atomic(path: Path, data) -> None:
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, path)
+    """Write beside the file, under a name no other writer has, then put it in
+    place: a reader never finds half a file, and two sessions that write at the
+    same moment do not write into each other's."""
+    _remove_stale_temporaries(path)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    try:
+        tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)  # no half-written file is left beside it
+        except OSError:
+            pass
+        raise

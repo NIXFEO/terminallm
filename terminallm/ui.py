@@ -229,10 +229,11 @@ def print_history_table(sessions: list[dict]) -> None:
     table.add_column("Summary", style="dim")
     for s in sessions:
         summary = s["summary"]
-        table.add_row(
-            s["id"], s["date"], s["skill"], str(s["messages"]),
-            escape(summary[:80] + ("..." if len(summary) > 80 else "")),
-        )
+        # Text, not markup: a summary is shown as it was written, brackets included.
+        shown = Text(summary[:80] + ("..." if len(summary) > 80 else ""))
+        if s.get("in_progress"):
+            shown.append("  (in progress)", style="green")
+        table.add_row(s["id"], s["date"], s["skill"], str(s["messages"]), shown)
     console.print(table)
 
 
