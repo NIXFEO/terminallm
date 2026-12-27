@@ -329,7 +329,11 @@ def test_a_failed_check_says_why_and_which_version_is_in_use(capsys):
     assert "Could not ask pypi.org for the latest version: pypi.org could not be reached" in said
     assert f"You have TerminaLLM {__version__}." in said
 
-    assert cli.run_update(failing(KeyboardInterrupt())) == 1
+    try:
+        code = cli.run_update(failing(KeyboardInterrupt()))
+    except KeyboardInterrupt:  # left to pytest, it would stop the whole run
+        pytest.fail("Ctrl+C was not taken by the check for a newer version")
+    assert code == 130  # the code of every run that Ctrl+C ends
     assert "Cancelled." in shown(capsys)
 
 

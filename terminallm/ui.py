@@ -145,6 +145,13 @@ def print_warning(msg: str) -> None:
     console.print(f"[bold yellow]![/bold yellow] {escape(str(msg))}", emoji=False)
 
 
+def print_interrupted(msg: str) -> None:
+    """The one line of a command that Ctrl+C ends. It starts on a line of its own:
+    the key may have been pressed in the middle of what was being printed."""
+    console.print()
+    print_warning(msg)
+
+
 def print_info(msg: str) -> None:
     console.print(f"[bold cyan]·[/bold cyan] {escape(str(msg))}", emoji=False)
 

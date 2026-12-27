@@ -16,12 +16,13 @@ pytest                # must pass; no AWS account or network needed
 terminallm --version
 ```
 
-The virtual environment holds absolute paths: recreate it if the folder is moved or renamed.
+The virtual environment holds absolute paths: recreate it if the folder is moved or renamed. The `terminallm` and `tllm` commands of the environment are written when the package is installed: after a change of `[project.scripts]` (0.19.4 moved them to `terminallm/__main__.py`), run `pip install -e ".[dev]"` again.
 
 ## Layout
 
 | File | Role |
 |---|---|
+| `terminallm/__main__.py` | What the commands start: it loads the rest from inside `main`, so that Ctrl+C pressed while it loads ends the command with one line. It loads nothing itself, and holds the handler of Ctrl+C while the rest loads: a key that a loading module loses still ends the command |
 | `terminallm/cli.py` | Arguments, `AppState`, REPL, slash commands, print mode, MCP start-up |
 | `terminallm/agent.py` | Agent loop, history invariants, compaction |
 | `terminallm/bedrock.py` | Converse client: streaming assembly, errors, model listing |
@@ -55,7 +56,7 @@ The virtual environment holds absolute paths: recreate it if the folder is moved
 
 - New behaviour comes with a test. Tests never call AWS: use `make_client` from `tests/conftest.py`. The autouse fixture points `TERMINALLM_HOME` at a temporary folder; never touch the real one. To limit a patch to part of a test, use `with monkeypatch.context()`, never `monkeypatch.undo()`, which also undoes what fixtures set. Loading `tests/conftest.py`, from a script of your own too, points `TERMINALLM_HOME`, the home folder and the two AWS files (`AWS_CONFIG_FILE`, `AWS_SHARED_CREDENTIALS_FILE`) at a temporary folder for the run, and removes `AWS_BEARER_TOKEN_BEDROCK`, `AWS_PROFILE` and `AWS_DEFAULT_PROFILE` from its environment. The suite hides the real terminal from the code under test, with `pytest -s` too: a test that needs a keyboard makes a pseudo-terminal of its own, as `tests/test_approval_prompt.py` does, and is skipped on Windows. A test that needs the shells of Windows (cmd.exe, PowerShell) runs only there. Every test also runs with `TERM` set to an ordinary terminal and with a prompt_toolkit input that reads nothing: a test about a `dumb` terminal sets `TERM` itself.
 - Adding a tool: spec + `ToolBox` method + registration in `ToolBox.__init__`, raise `ToolError` for failures, document it in the README tools table.
-- UI text lives in `ui.py`; `tools.py` and `agent.py` do not print.
+- UI text lives in `ui.py`; `tools.py` and `agent.py` do not print. The one exception is the line `__main__.py` writes when Ctrl+C is pressed while the rest loads: `ui.py` is not loaded yet.
 - New dependencies and changes to file formats under `~/.terminallm` are discussed first.
 - The MCP SDK is version 2 (`from mcp import Client`, snake_case fields). Check the installed package rather than assuming the v1 API.
 - Bump `terminallm/__init__.py` `__version__` for user-visible changes; the release workflow requires the git tag to match it.
