@@ -51,6 +51,19 @@ def _load(path: Path) -> list[dict]:
         return []
 
 
+def _load_to_change(path: Path) -> list[dict]:
+    """The list as it is on disk, for a writer that puts it back changed. A file that
+    is there but cannot be read at this moment is an error, not an empty list:
+    writing that back would remove the records of every other session. No file, or
+    text that is not JSON, is an empty list, as for _load; bytes that are not text
+    are an error for both."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError):
+        return []
+    return data if isinstance(data, list) else []
+
+
 def _save(path: Path, entries: list[dict]) -> None:
     ensure_dirs()
     write_json_atomic(path, entries)
@@ -92,14 +105,42 @@ def transcript(messages: list[dict]) -> list[dict]:
     return out
 
 
+def keep_session(session: dict, messages: list[dict]) -> None:
+    """Record a session that is still going on: what was said in it so far, with
+    no summary and no end. A session that never reaches its end (its terminal
+    was closed, the machine stopped) then stays in the project's memory as it
+    was at its last turn.
+    It takes nobody's place: the file may hold one record more than the limit
+    while a session goes on, or after one that was cut short. /clear may yet
+    remove this record, and what it had pushed out could not be brought back.
+    And a file that cannot be read at this moment is an error here (the record
+    is tried again at the next turn that is kept), not an empty list to which
+    this session alone would be written back."""
+    _record(session, messages, MAX_SESSIONS + 1, _load_to_change)
+
+
 def close_session(session: dict, messages: list[dict], summary: Optional[str] = None) -> None:
+    """Record a session that ends: what was said in it, and its summary when there is one."""
     session["ended_at"] = _now()
-    session["messages"] = transcript(messages)
     if summary:
         session["summary"] = summary
-    sessions = [s for s in _load(_sessions_file()) if s.get("id") != session["id"]]
+    _record(session, messages, MAX_SESSIONS, _load)
+
+
+def drop_session(session_id: str) -> None:
+    """Remove the record of a session, when it has one: nothing said in it is left to record."""
+    sessions = _load_to_change(_sessions_file())
+    others = [s for s in sessions if not (isinstance(s, dict) and s.get("id") == session_id)]
+    if len(others) != len(sessions):
+        _save(_sessions_file(), others)
+
+
+def _record(session: dict, messages: list[dict], limit: int, read) -> None:
+    session["messages"] = transcript(messages)
+    mine = session["id"]
+    sessions = [s for s in read(_sessions_file()) if not (isinstance(s, dict) and s.get("id") == mine)]
     sessions.append(session)
-    _save(_sessions_file(), sessions[-MAX_SESSIONS:])
+    _save(_sessions_file(), sessions[-limit:])
 
 
 # ── Long-term memory ─────────────────────────────────────────────────────────
@@ -166,7 +207,9 @@ def build_summary_prompt(messages: list[dict]) -> str:
     )
 
 
-def format_history_display(workdir: str, max_sessions: int = 10) -> list[dict]:
+def format_history_display(workdir: str, max_sessions: int = 10, current: str = "") -> list[dict]:
+    """The sessions on record for this folder, most recent first. `current` is the id
+    of the session that asks: it is on record from its first turn on, and is marked."""
     sessions = [s for s in _load(_sessions_file()) if _same_project(s, workdir)][-max_sessions:]
     return [
         {
@@ -175,6 +218,7 @@ def format_history_display(workdir: str, max_sessions: int = 10) -> list[dict]:
             "skill": s.get("skill") or "-",
             "messages": len(s.get("messages", [])),
             "summary": s.get("summary") or _first_user_text(s.get("messages", [])) or "(empty)",
+            "in_progress": bool(current) and s.get("id") == current,
         }
         for s in reversed(sessions)
     ]

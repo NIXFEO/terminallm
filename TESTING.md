@@ -40,6 +40,7 @@ terminallm
 | `terminallm --continue` in two terminals, then a message in each | The first to answer says nothing more; the second says "This conversation was continued in another session" after its answer; `/resume` lists both conversations |
 | `terminallm --continue` in two terminals, a message in one, then `/resume` in the other | The conversation is listed as "(continued in another session)", with two more messages; choosing it answers "Continuing: …" with that number of messages |
 | `terminallm --continue` in two terminals, a message in one, `/clear` in the other | `terminallm --resume` still lists the conversation, with the two messages more |
+| Quit both. Start `terminallm` in the same folder, send `the session I will close`, wait for the answer, then close the terminal window without `/exit`. In a new terminal, in the same folder: `terminallm`, one message, then `/history` | The session whose window was closed is listed, by its first message (`the session I will close`) and without a summary; the one you are in is listed too, marked `(in progress)` (0.19.3) |
 
 ### Doctor
 
