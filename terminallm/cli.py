@@ -84,6 +84,7 @@ class AppState:
         self.tools_enabled: bool = bool(self.cfg.get("tools_enabled", True))
         self.prices, self.price_problems = pricing.parse_prices(self.cfg.get("prices"))
         self.last_error = ""  # why the last message failed, for --json
+        self.interrupted = False  # Ctrl+C ended the last message: the print mode then ends as an interruption does
         # False after a turn that failed, was interrupted or cut short: what was typed
         # meanwhile is then not sent by itself (ui.TypedAhead.collect).
         self.ended_well = True
@@ -204,11 +205,11 @@ class AppState:
             return notes
         try:
             self.mcp = mcp_client.McpManager(self.workdir, on_login=self.on_mcp_login)
+            atexit.register(self.close_mcp)  # before they start: servers whose start is interrupted are ended too
             self.mcp.start(approved)
         except ImportError:
             self.mcp = None
             return notes + ["MCP servers are configured but the 'mcp' package is missing: pip install mcp"]
-        atexit.register(self.close_mcp)
         for name, _, error, _ in self.mcp.status():
             if error:
                 notes.append(f"MCP server '{name}' failed to start: {error}")
@@ -588,7 +589,7 @@ def send(
     typed, starts_it = text, not state.agent.messages and not state.conversation_title
     if state.undo_note:
         text = f"{state.undo_note}\n\n{text}"
-    state.last_error = ""
+    state.last_error, state.interrupted = "", False
     state.toolbox.changes.begin_turn(state.conversation_id)
     before = list(state.agent.messages)
     result: Optional[TurnResult] = None
@@ -598,7 +599,7 @@ def send(
             attachments=attachments,
         )
     except KeyboardInterrupt:
-        state.last_error = "Interrupted."
+        state.last_error, state.interrupted = "Interrupted.", True
         ui.print_warning(state.last_error)
     except (ClientError, BotoCoreError) as e:
         state.last_error = _describe(e, state)
@@ -949,43 +950,55 @@ def run_turn(text: str, state: AppState, events: AgentEvents) -> None:
 def run_interactive(
     saved_cfg: dict, overrides: dict, resume: bool, plan: bool = False, pick: bool = False,
 ) -> int:
-    """`resume` continues the last conversation of the folder; `pick` shows the saved ones and asks which."""
-    permissions = Permissions(prompt=ui.ask_permission, store=PermissionStore(Path.cwd()))
-    state = AppState(saved_cfg, overrides, Path.cwd(), permissions, resume=resume and not pick, plan=plan)
-    state.recording = True
-    state.toolbox.on_todos = ui.print_todos
-    state.sub_events = ui.SubagentEvents()
-    events = ui.TerminalEvents()
-    state.on_mcp_login = ui.print_mcp_login
+    """`resume` continues the last conversation of the folder; `pick` shows the saved ones and asks which.
+    Ctrl+C pressed before the first input line ends the command: there is no turn
+    to interrupt yet and nothing to save. Three places of the start-up take it
+    themselves, and the start goes on: the question about a server proposed by
+    the project (a no for that server), the wait for a server that is slow to
+    start (that server is given up) and the list of `--resume` (none is chosen)."""
+    state: Optional[AppState] = None
+    try:
+        permissions = Permissions(prompt=ui.ask_permission, store=PermissionStore(Path.cwd()))
+        state = AppState(saved_cfg, overrides, Path.cwd(), permissions, resume=resume and not pick, plan=plan)
+        state.recording = True
+        state.toolbox.on_todos = ui.print_todos
+        state.sub_events = ui.SubagentEvents()
+        events = ui.TerminalEvents()
+        state.on_mcp_login = ui.print_mcp_login
 
-    ui.print_banner()
-    for note in state.start_mcp():
-        ui.print_warning(note)
-    if state.mcp:
-        ui.print_info(f"MCP tools available: {len(state.mcp.tools())}  (/mcp for details)")
-    if state.hooks:
-        ui.print_info(f"Hooks active: {len(state.hooks)}  (/hooks for details)")
-    ui.print_info(f"Working directory: {state.workdir}")
-    for label, _ in state.instructions:
-        ui.print_info(f"Loaded {label}")
-    custom = [s.name for s in state.skills.all() if s.source != "builtin"]
-    if custom:
-        ui.print_info(f"Skills from your files: {', '.join(custom)}")
-    if state.current_skill:
-        ui.print_info(f"Active skill: {state.current_skill.icon} {state.current_skill.name}")
-    if pick:
-        resume_command(state)
-    elif resume:
-        if state.resumed:
-            ui.print_success(f"Continuing the last conversation ({ui.count_messages(state.resumed)}).")
-        else:
-            ui.print_info("No earlier conversation to continue in this folder.")
-    report_credentials(state)
-    ui.print_info("Type /help for commands, or start writing.")
-    ui.print_rule()
+        ui.print_banner()
+        for note in state.start_mcp():
+            ui.print_warning(note)
+        if state.mcp:
+            ui.print_info(f"MCP tools available: {len(state.mcp.tools())}  (/mcp for details)")
+        if state.hooks:
+            ui.print_info(f"Hooks active: {len(state.hooks)}  (/hooks for details)")
+        ui.print_info(f"Working directory: {state.workdir}")
+        for label, _ in state.instructions:
+            ui.print_info(f"Loaded {label}")
+        custom = [s.name for s in state.skills.all() if s.source != "builtin"]
+        if custom:
+            ui.print_info(f"Skills from your files: {', '.join(custom)}")
+        if state.current_skill:
+            ui.print_info(f"Active skill: {state.current_skill.icon} {state.current_skill.name}")
+        if pick:
+            resume_command(state)
+        elif resume:
+            if state.resumed:
+                ui.print_success(f"Continuing the last conversation ({ui.count_messages(state.resumed)}).")
+            else:
+                ui.print_info("No earlier conversation to continue in this folder.")
+        report_credentials(state)
+        ui.print_info("Type /help for commands, or start writing.")
+        ui.print_rule()
 
-    # What is typed at the prompt is kept for later sessions only where memory is enabled.
-    prompt_session = ui.get_prompt_session(make_completer(state), remember=state.memory_enabled)
+        # What is typed at the prompt is kept for later sessions only where memory is enabled.
+        prompt_session = ui.get_prompt_session(make_completer(state), remember=state.memory_enabled)
+    except KeyboardInterrupt:
+        ui.print_interrupted("Interrupted before the first input line: no session was started.")
+        if state is not None:
+            state.close_mcp()  # the servers that were started are ended with the command: a few seconds at most
+        return INTERRUPTED
     try:
         while True:
             try:
@@ -1132,6 +1145,17 @@ def json_report(state: Optional[AppState], result: Optional[TurnResult], tools: 
     }, ensure_ascii=False)
 
 
+_report_written = False  # the JSON object of this run is on stdout: it is never written twice
+
+
+def write_report(report: str) -> None:
+    """The one object of a --json run. Marked as written before it is: Ctrl+C that falls while it
+    is written, or right after, does not add a second one (main)."""
+    global _report_written
+    _report_written = True
+    print(report, flush=True)
+
+
 def run_print(
     prompt: str, saved_cfg: dict, overrides: dict, auto_approve: bool, resume: bool, plan: bool = False,
     as_json: bool = False, client: Optional[BedrockClient] = None,
@@ -1140,7 +1164,7 @@ def run_print(
     if not prompt.strip():
         ui.print_error("Empty prompt.")
         if as_json:
-            print(json_report(None, None, [], "Empty prompt."), flush=True)
+            write_report(json_report(None, None, [], "Empty prompt."))
         return 2
     # Rules saved for this project still apply; anything else is refused without --yes.
     permissions = Permissions(mode="auto" if auto_approve else "deny", store=PermissionStore(Path.cwd()))
@@ -1160,7 +1184,9 @@ def run_print(
     finally:
         state.close_mcp()
     if as_json:
-        print(json_report(state, result, events.tools, state.last_error), flush=True)
+        write_report(json_report(state, result, events.tools, state.last_error))
+    if state.interrupted:
+        return INTERRUPTED  # Ctrl+C during the request: the same code as Ctrl+C anywhere else in the command
     return 0 if result is not None and not result.hit_turn_limit else 1
 
 
@@ -1187,7 +1213,8 @@ def run_doctor(cfg: dict, workdir: Path, client: Optional[BedrockClient] = None)
 
 def run_update(fetch=None) -> int:
     """Say whether PyPI has a newer version, and how to get it. Nothing is
-    installed. Returns 1 when PyPI could not be asked."""
+    installed. Returns 1 when PyPI could not be asked, and the code of an
+    interruption when Ctrl+C ended the asking."""
     from . import update
 
     try:
@@ -1198,15 +1225,47 @@ def run_update(fetch=None) -> int:
         return 1
     except KeyboardInterrupt:
         ui.print_warning("Cancelled.")
-        return 1
+        return INTERRUPTED
     ui.print_update(report)
     return 0
 
 
 # ── Entry point ──────────────────────────────────────────────────────────────
 
+INTERRUPTED = 130  # the exit status a shell gives for a command ended by Ctrl+C
+
+
 def main(argv: Optional[list[str]] = None) -> int:
-    args = parse_args(argv)
+    """The command, once it is loaded (`__main__.py` loads it). Ctrl+C that nothing
+    else took ends it here with one line and the status of an interruption. With
+    --json the object of an interruption is written unless the run already wrote
+    its own: there is never a second one."""
+    global _report_written
+    _report_written = False
+    args = None
+    try:
+        args = parse_args(argv)
+        return dispatch(args)
+    except KeyboardInterrupt:
+        if args is None:
+            # The arguments are not read yet: the mode is not known and nothing was started, as while
+            # the command loads. The same line, on stderr, and no JSON object.
+            ui.set_console(Console(stderr=True))
+            ui.print_interrupted("Interrupted while TerminaLLM was loading: nothing was started.")
+            return INTERRUPTED
+        # The mode is read here, from the arguments: a key can fall right after they are read.
+        printing = args.prompt is not None
+        as_json = printing and bool(args.as_json)
+        if printing:
+            # As for any failure in print mode: the reason on stderr, and the JSON object when asked for.
+            ui.set_console(Console(stderr=True))
+        ui.print_interrupted("Interrupted.")
+        if as_json and not _report_written:
+            write_report(json_report(None, None, [], "Interrupted."))
+        return INTERRUPTED
+
+
+def dispatch(args: argparse.Namespace) -> int:
     saved_cfg = load_config()
     overrides: dict = {}
     if args.model:
@@ -1230,7 +1289,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 ui.set_console(Console(stderr=True))
                 ui.print_error(refusal)
                 if args.as_json:
-                    print(json_report(None, None, [], refusal), flush=True)
+                    write_report(json_report(None, None, [], refusal))
                 return 2
             return run_print(
                 args.prompt, saved_cfg, overrides, args.yes, args.resume, args.plan, args.as_json,

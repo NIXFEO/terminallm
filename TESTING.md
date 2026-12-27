@@ -5,7 +5,7 @@
 ```bash
 source .venv/bin/activate
 ruff check .
-pytest                      # whole suite, no AWS or network (under a minute on a recent machine)
+pytest                      # whole suite, no AWS or network (about a minute on a recent machine)
 pytest tests/test_agent.py  # one file
 pytest -k compact           # tests whose name contains "compact"
 ```
@@ -14,7 +14,7 @@ In VS Code: choose the `.venv` interpreter (Python: Select Interpreter), then op
 
 ## Manual checklist
 
-These need a real terminal and real AWS access, and each prompt costs tokens. Work in a throwaway copy of a small project, not in something precious.
+These need a real terminal and real AWS access, and each prompt costs tokens. Work in a throwaway copy of a small project, not in something precious. From a checkout installed before 0.19.4, run `pip install -e ".[dev]"` again first: until then Ctrl+C while the command loads still shows a traceback.
 
 ```bash
 mkdir -p ~/tllm-playground && cd ~/tllm-playground
@@ -28,6 +28,7 @@ terminallm
 | Try | Expect |
 |---|---|
 | Start `terminallm` | Banner, working directory, "AWS credentials: ..." in green |
+| `/exit`, then start `terminallm` again and press Ctrl+C at once, before the input line shows. Do this before any MCP server is set up (no `~/.terminallm/mcp.json`, no `.mcp.json` in the folder): a server that is being started takes the key (see MCP) | One line, `Interrupted while TerminaLLM was loading: nothing was started.` or `Interrupted before the first input line: no session was started.` (for an instant between the two, plain `Interrupted.`), and no traceback; `echo $?` (macOS, Linux) says 130. (A key pressed in the very first instants, while Python itself starts, ends the command without that line, at times with a traceback of Python's own (it begins with `Fatal Python error`, or is a plain `KeyboardInterrupt` one), or is not taken at all: try again a little later. A key pressed too late, once the input line is there, only says `Ctrl+C: type /exit (or Ctrl+D) to quit.`: leave with `/exit` and press sooner.) Start `terminallm` again for the next steps |
 | `Read notes.txt and tell me the code word` | A `read_file` line, then the answer |
 | `Without reading again, what was the code word?` | Answered from memory, no tool call |
 | `/usage` | Token counts and current context size |
@@ -143,6 +144,7 @@ Put a server you trust in `~/.terminallm/mcp.json` (format in the README), resta
 | Ask for something that needs one of its tools | Approval prompt showing the tool and its arguments |
 | Put a server in a project's `.mcp.json`, restart there | You are asked before it starts; answering `n` leaves it off |
 | Restart there again, and press Enter alone, then Ctrl+C at that question | `Enter alone is not an answer: type y, n, a or p.`, then `MCP server '…' from .mcp.json was not started (not approved).` and the prompt: no traceback |
+| In a folder without a `.mcp.json` (with one, the question about its server comes first and takes the key), add to `~/.terminallm/mcp.json` a server that takes long to start (a command that only sleeps will do: `"slow": {"command": "sleep", "args": ["30"]}`), start `terminallm`, wait two seconds (the pause after the banner) and press Ctrl+C; then `/exit` at once | `MCP server 'slow' failed to start: cancelled`, then the prompt: the session starts without that server. After `/exit`, which then takes a couple of seconds, that server's process is gone (`pgrep -fl "sleep 30"` finds nothing). Take the server out of `mcp.json` afterwards. If it is the section's own server that is said to be cancelled, it was still starting after two seconds: take it out of `mcp.json` for this row |
 | A remote server with `"auth": "oauth"` in `~/.terminallm/mcp.json`, restart | An address to open; after signing in, the start goes on and its tools are listed |
 | Restart again | No sign-in asked |
 | `/mcp logout <name>`, restart | Sign-in asked again |
@@ -175,6 +177,7 @@ terminallm -p "Summarize @notes.txt" --no-tools         # file attached, no tool
 terminallm -p "hello" --model not.a-model               # clear error, exit code 1
 terminallm -p "List the files here" --json              # one JSON object on stdout: ok true, result, usage, tools
 terminallm -p "hello" --model not.a-model --json        # ok false, the reason in "error", exit code 1
+terminallm -p "Count from 1 to 300, one number per line"   # Ctrl+C during the answer: "Interrupted." on stderr, exit code 130
 ```
 
 ## Reporting what you find

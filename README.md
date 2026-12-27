@@ -69,7 +69,7 @@ Some refusals are not about your identity at all. When AWS answers `Error 002: A
 
 ### In scripts
 
-With `--print`, the answer goes to stdout and tool activity to stderr; the exit code is 0 when the answer is complete. Add `--json` to get one JSON object on stdout instead, written at the end:
+With `--print`, the answer goes to stdout and tool activity to stderr; the exit code is 0 when the answer is complete, and 130 when Ctrl+C ended the run. Add `--json` to get one JSON object on stdout instead, written at the end:
 
 ```bash
 terminallm -p "Which file defines the CLI arguments?" --json | jq -r .result
@@ -89,7 +89,7 @@ terminallm -p "Which file defines the CLI arguments?" --json | jq -r .result
 }
 ```
 
-`ok` is false, with the reason in `error`, when the request failed or stopped at `max_turns`; the exit code is then 1. `cost_usd` is filled when you set a price for the model (see Costs). `tools` lists the tool calls in order; those of a sub-agent are not included.
+`ok` is false, with the reason in `error`, when the request failed or stopped at `max_turns`; the exit code is then 1. When Ctrl+C ended the run, `error` is `Interrupted.` and the exit code is 130 (it was 1 up to 0.19.3 when the key fell during the answer); a run interrupted while it is still loading, in its first tenth of a second or so, writes no object: go by the exit code (130; in the very first instants, where Python itself is interrupted, it can be 1). `cost_usd` is filled when you set a price for the model (see Costs). `tools` lists the tool calls in order; those of a sub-agent are not included.
 
 ### Checking your set-up
 
@@ -105,7 +105,7 @@ It checks, one line each: your settings file, hooks and MCP declarations, AWS cr
 terminallm update
 ```
 
-It asks pypi.org for the latest version and compares it with yours. When a newer one exists, it gives the command for the way your copy was installed (uv, pipx or pip); it installs nothing itself. The request is made only when you type the command, never at start-up, and carries nothing about you or your project. The exit code is 1 when pypi.org could not be asked.
+It asks pypi.org for the latest version and compares it with yours. When a newer one exists, it gives the command for the way your copy was installed (uv, pipx or pip); it installs nothing itself. The request is made only when you type the command, never at start-up, and carries nothing about you or your project. The exit code is 1 when pypi.org could not be asked, and 130 when Ctrl+C ended the asking.
 
 ## Use
 
@@ -257,7 +257,7 @@ Under the prompt, one line shows where you are: the model, the size of the conve
 - `@screenshot.png` attaches an image (png, jpeg, gif, webp, up to 3.75 MB) for models that accept images. The default model does not.
 - Tab also completes slash commands and skill names.
 - Alt+Enter (or Esc, then Enter) starts a new line; pasted text keeps its line breaks.
-- Ctrl+C interrupts a response without leaving the session.
+- Ctrl+C interrupts a response without leaving the session. Pressed before the first input line, while TerminaLLM starts, it ends the command with one line and the exit code 130 (in the very first instants, while Python itself starts: without that line, at times with the exit code 1, and now and then not at all: press again); at a question asked during the start (a server proposed by the project, the list of `--resume`) it only answers no, and while an MCP server is slow to start it only gives up that server.
 
 ### Typing while the model works
 

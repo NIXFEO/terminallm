@@ -30,6 +30,7 @@ import hashlib
 import json
 import os
 import re
+import signal
 import threading
 import time
 from dataclasses import dataclass, field
@@ -39,6 +40,7 @@ from typing import Any, Optional
 from .config import config_dir
 
 CONNECT_TIMEOUT = 30
+ENDING_TIMEOUT = 8  # seconds given to the servers whose start was given up to be ended, when the servers are closed
 CALL_TIMEOUT = 120
 _ENV_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 _NAME_RE = re.compile(r"[^a-zA-Z0-9_-]")
@@ -174,6 +176,7 @@ class _Server:
     stop: Any = None     # asyncio.Event, created on the loop
     task: Any = None
     signing_in: bool = False  # waiting for the user in the browser
+    ended: threading.Event = field(default_factory=threading.Event)  # its task is over: a local server is ended
 
 
 def _root_cause(exc: BaseException) -> str:
@@ -181,6 +184,19 @@ def _root_cause(exc: BaseException) -> str:
         exc = exc.exceptions[0]
     text = str(exc).strip() or type(exc).__name__
     return text.splitlines()[0][:300]
+
+
+def _whatever_is_pressed(wait, seconds: float):
+    """`wait(seconds)`, taken up again for what is left of its time when Ctrl+C cuts it short. Closing
+    the servers has its own limits; a key that ended one of its waits, or cancelled the task that is
+    ending a server, would leave that server running. What `wait` returns or raises when its time is
+    over is returned or raised."""
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            return wait(max(0.0, deadline - time.monotonic()))
+        except KeyboardInterrupt:
+            pass
 
 
 class McpManager:
@@ -226,6 +242,32 @@ class McpManager:
                 server.task.cancel()
 
     def close(self) -> None:
+        """For the time of the closing, Ctrl+C is taken here and nothing is raised: not in the waits, and
+        not between them either, where an interruption would leave the closing. Only where the handler in
+        place is Python's own, and only in the main thread, where Python raises the key."""
+        def nothing(number, frame):
+            pass
+
+        try:
+            try:
+                if signal.getsignal(signal.SIGINT) is signal.default_int_handler:
+                    signal.signal(signal.SIGINT, nothing)
+            except ValueError:  # not the main thread
+                pass
+            self._close()
+        finally:
+            try:
+                if signal.getsignal(signal.SIGINT) is nothing:  # only this call can have put it there
+                    signal.signal(signal.SIGINT, signal.default_int_handler)
+            except BaseException:
+                # Python handles the signals that wait before it changes a handler, and changes nothing when
+                # the handler of one of them raises (a time limit, say): `nothing` would stay in place, and
+                # Ctrl+C would have no effect on whatever runs after the closing. Given back at a second try.
+                if signal.getsignal(signal.SIGINT) is nothing:
+                    signal.signal(signal.SIGINT, signal.default_int_handler)
+                raise
+
+    def _close(self) -> None:
         loop = self._loop
         if loop is None:
             return
@@ -235,16 +277,30 @@ class McpManager:
         for server in self.servers.values():
             if server.task is not None:
                 try:
-                    server.task.result(5)
+                    _whatever_is_pressed(server.task.result, 5)
                 except BaseException:  # noqa: BLE001 - closing must not raise
                     server.task.cancel()
+        # A server whose start was given up (no answer in time, Ctrl+C while it was waited for) is
+        # still being ended by its task, which closes its input, waits, then kills it. The loop is
+        # not stopped under that task: the server would be left running after the command.
+        deadline = time.monotonic() + ENDING_TIMEOUT
+        for server in self.servers.values():
+            if server.task is not None:
+                _whatever_is_pressed(server.ended.wait, deadline - time.monotonic())
         loop.call_soon_threadsafe(loop.stop)
         if self._thread is not None:
-            self._thread.join(5)
+            _whatever_is_pressed(self._thread.join, 5)
         self._loop = None
         self.servers.clear()
 
     async def _serve(self, server: _Server) -> None:
+        """The task of one server, from its start to its end."""
+        try:
+            await self._connect(server)
+        finally:
+            server.ended.set()  # whatever happened, its task is over: a local server has been ended
+
+    async def _connect(self, server: _Server) -> None:
         from mcp import Client  # imported here: only needed when servers are configured
 
         cfg = server.config
