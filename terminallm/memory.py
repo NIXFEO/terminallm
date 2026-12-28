@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Optional
 
 from .agent import COMPACT_PREFIX
-from .config import ensure_dirs, memory_dir, write_json_atomic
+from .config import ensure_dirs, memory_dir, private_dir, write_json_atomic
 
 MAX_SESSIONS = 50
 MAX_LONG_TERM = 100
@@ -378,7 +378,8 @@ def _write(
     workdir: str, conversation_id: str, messages: list[dict], title: str, saved_at: str, expect=_UNCHECKED,
 ) -> None:
     path = _conversation_file(workdir, conversation_id)
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    private_dir(path.parent.parent)
+    path.parent.mkdir(mode=0o700, exist_ok=True)  # for its owner only wherever it is made, as it has always been
     # A temporary file of its own for each save (created owner-only): two sessions
     # that save the same conversation at the same moment do not write into each other.
     fd, name = tempfile.mkstemp(dir=path.parent, prefix=f"{conversation_id}.", suffix=".tmp")

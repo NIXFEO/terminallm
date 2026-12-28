@@ -37,7 +37,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
-from .config import config_dir
+from .config import config_dir, file_mode, owner_only, private_dir
 
 CONNECT_TIMEOUT = 30
 ENDING_TIMEOUT = 8  # seconds given to the servers whose start was given up to be ended, when the servers are closed
@@ -199,6 +199,18 @@ def _whatever_is_pressed(wait, seconds: float):
             pass
 
 
+def open_log(server: str):
+    """The file a local server's error output is added to, in the settings folder:
+    for its owner only, like its folder (see `config.ours`), since a server may
+    write there whatever it was given. One left by an older version is made so."""
+    log_dir = config_dir() / "logs"
+    private_dir(log_dir)
+    path = log_dir / f"mcp-{_NAME_RE.sub('_', server)}.log"
+    log = os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, file_mode()), "a", encoding="utf-8")
+    owner_only(path)
+    return log
+
+
 class McpManager:
     def __init__(self, workdir: Optional[Path] = None, on_login=None):
         """`on_login(server name, address)` shows the user where to sign in to an
@@ -326,9 +338,7 @@ class McpManager:
                 from mcp import StdioServerParameters
                 from mcp.client.stdio import get_default_environment, stdio_client
 
-                log_dir = config_dir() / "logs"
-                log_dir.mkdir(parents=True, exist_ok=True)
-                log = open(log_dir / f"mcp-{_NAME_RE.sub('_', cfg.name)}.log", "a", encoding="utf-8")  # noqa: SIM115
+                log = open_log(cfg.name)
                 env = {**get_default_environment(), **{k: _expand(v) for k, v in cfg.env.items()}}
                 params = StdioServerParameters(
                     command=cfg.command, args=cfg.args, env=env, cwd=cfg.cwd or self.workdir

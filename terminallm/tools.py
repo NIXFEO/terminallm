@@ -529,7 +529,8 @@ class ToolBox:
         listed = self._git_files(base)
         if listed is not None:
             for p in listed:
-                if not IGNORED_DIRS.intersection(p.relative_to(self.workdir).parts[:-1]) and p.is_file():
+                # os.path: a file in a folder that is closed to this account is passed over, not an error.
+                if not IGNORED_DIRS.intersection(p.relative_to(self.workdir).parts[:-1]) and os.path.isfile(p):
                     yield p
             return
         for root, dirs, files in os.walk(base):

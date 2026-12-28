@@ -2,6 +2,7 @@
 
 import io
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -88,6 +89,10 @@ def test_real_server_tools_calls_errors_and_env(manager):
     status = {name: (error, tools) for name, _, error, tools in manager.status()}
     assert status["demo"] == ("", ["add", "whoami", "explode"])
     assert status["broken"][0] and status["missing"][0]
+    if os.name == "posix":  # the log each start opened, and its folder, are their owner's only
+        logs = config_dir() / "logs"
+        found = [oct(path.stat().st_mode & 0o777) for path in (config_dir(), logs, *sorted(logs.iterdir()))]
+        assert found == ["0o700"] * 2 + ["0o600"] * 3
 
     tools = {t.name: t for t in manager.tools()}
     assert sorted(tools) == ["add", "explode", "whoami"]

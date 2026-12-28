@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 from urllib.parse import parse_qs, urlsplit
 
-from .config import config_dir
+from .config import config_dir, private_dir
 
 LOGIN_TIMEOUT = 300  # seconds the user has to sign in
 CALLBACK_PATH = "/callback"
@@ -59,7 +59,7 @@ def _write(data: dict) -> None:
     if not data:
         path.unlink(missing_ok=True)
         return
-    path.parent.mkdir(parents=True, exist_ok=True)
+    private_dir(path.parent)
     tmp = path.with_suffix(".json.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
