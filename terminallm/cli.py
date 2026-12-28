@@ -18,7 +18,7 @@ from rich.text import Text
 from . import __version__, export, hooks, memory, pricing, ui
 from .agent import Agent, AgentEvents, CompactError, TurnResult
 from .bedrock import PROFILE_IS_A_NAME, BedrockClient, describe_error, profiles_found, visible_text
-from .config import DEFAULT_CONFIG, config_file, load_config, save_config
+from .config import DEFAULT_CONFIG, closed_to_us, config_dir, config_file, keep_private, load_config, save_config
 from .skills import (
     Skill,
     SkillRegistry,
@@ -1265,7 +1265,25 @@ def main(argv: Optional[list[str]] = None) -> int:
         return INTERRUPTED
 
 
+def refuse(args: argparse.Namespace, reason: str) -> int:
+    """A command that is not run: the reason, and the exit code 2. In print mode the
+    reason goes to stderr, with the JSON object on stdout when it was asked for."""
+    if args.prompt is not None:
+        ui.set_console(Console(stderr=True))
+    ui.print_error(reason)
+    if args.prompt is not None and args.as_json:
+        write_report(json_report(None, None, [], reason))
+    return 2
+
+
 def dispatch(args: argparse.Namespace) -> int:
+    if closed_to_us():
+        return refuse(args, (
+            f"Your account cannot read what is kept in the settings folder {config_dir()}: the folder, or something "
+            "in it, belongs to another account or had its permissions changed. Name a folder of your own with "
+            "TERMINALLM_HOME, or give this one back to your account, with all that is in it."
+        ))
+    keep_private()  # what an older version left in the settings folder with ordinary modes is its owner's only
     saved_cfg = load_config()
     overrides: dict = {}
     if args.model:
@@ -1284,13 +1302,7 @@ def dispatch(args: argparse.Namespace) -> int:
             return run_update()
         if args.prompt is not None:
             if args.pick:
-                # As for any refusal in print mode: the reason on stderr, and the JSON object when asked for.
-                refusal = "--resume asks which conversation to continue: with --print, use --continue."
-                ui.set_console(Console(stderr=True))
-                ui.print_error(refusal)
-                if args.as_json:
-                    write_report(json_report(None, None, [], refusal))
-                return 2
+                return refuse(args, "--resume asks which conversation to continue: with --print, use --continue.")
             return run_print(
                 args.prompt, saved_cfg, overrides, args.yes, args.resume, args.plan, args.as_json,
             )

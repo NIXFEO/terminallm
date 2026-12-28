@@ -89,7 +89,7 @@ terminallm -p "Which file defines the CLI arguments?" --json | jq -r .result
 }
 ```
 
-`ok` is false, with the reason in `error`, when the request failed or stopped at `max_turns`; the exit code is then 1. When Ctrl+C ended the run, `error` is `Interrupted.` and the exit code is 130 (it was 1 up to 0.19.3 when the key fell during the answer); a run interrupted while it is still loading, in its first tenth of a second or so, writes no object: go by the exit code (130; in the very first instants, where Python itself is interrupted, it can be 1). `cost_usd` is filled when you set a price for the model (see Costs). `tools` lists the tool calls in order; those of a sub-agent are not included.
+`ok` is false, with the reason in `error`, when the request failed or stopped at `max_turns`; the exit code is then 1, or 2 when nothing was sent (an empty prompt, `--resume`, a settings folder your account cannot read). When Ctrl+C ended the run, `error` is `Interrupted.` and the exit code is 130 (it was 1 up to 0.19.3 when the key fell during the answer); a run interrupted while it is still loading, in its first tenth of a second or so, writes no object: go by the exit code (130; in the very first instants, where Python itself is interrupted, it can be 1). `cost_usd` is filled when you set a price for the model (see Costs). `tools` lists the tool calls in order; those of a sub-agent are not included.
 
 ### Checking your set-up
 
@@ -97,7 +97,7 @@ terminallm -p "Which file defines the CLI arguments?" --json | jq -r .result
 terminallm doctor
 ```
 
-It checks, one line each: your settings file, hooks and MCP declarations, AWS credentials, that the model answers, that streaming works, that the model calls a tool when asked, and whether your identity may list models. Whatever is wrong comes with what to do about it. The model checks send three small requests (a few hundred tokens at most). The exit code is 1 when something essential fails, so it can be used in a script. `/doctor` does the same from inside a session.
+It checks, one line each: your settings file, hooks and MCP declarations, AWS credentials, that the model answers, that streaming works, that the model calls a tool when asked, and whether your identity may list models. Whatever is wrong comes with what to do about it. The model checks send three small requests (a few hundred tokens at most). The exit code is 1 when something essential fails, and 2 when nothing was checked because your account cannot read the settings folder, so it can be used in a script. `/doctor` does the same from inside a session.
 
 ### Staying up to date
 
@@ -105,7 +105,7 @@ It checks, one line each: your settings file, hooks and MCP declarations, AWS cr
 terminallm update
 ```
 
-It asks pypi.org for the latest version and compares it with yours. When a newer one exists, it gives the command for the way your copy was installed (uv, pipx or pip); it installs nothing itself. The request is made only when you type the command, never at start-up, and carries nothing about you or your project. The exit code is 1 when pypi.org could not be asked, and 130 when Ctrl+C ended the asking.
+It asks pypi.org for the latest version and compares it with yours. When a newer one exists, it gives the command for the way your copy was installed (uv, pipx or pip); it installs nothing itself. The request is made only when you type the command, never at start-up, and carries nothing about you or your project. The exit code is 1 when pypi.org could not be asked, 2 when your account cannot read the settings folder, and 130 when Ctrl+C ended the asking.
 
 ## Use
 
@@ -362,11 +362,14 @@ If the same conversation is open in two terminals, or continued in the meantime 
 
 - Within a session, the full conversation including tool calls and results stays in context.
 - A session is recorded as it goes: after each turn, what was said in it so far (the text, not tool results) is kept **per working directory**. When it ends with `/exit` or Ctrl+D, the model also writes a short summary of it, and summaries are added to the system prompt of later sessions in the same folder. A session that ends otherwise (its terminal was closed, the machine stopped) stays on record without a summary: `/history` lists it, and its first request is among the notes given to the sessions that follow in the folder, as long as it is one of the three most recent. `/memory clear` removes the summaries, not this note: it goes when three more recent sessions are on record for the folder. A session in which nothing was said leaves no summary and no record, also when it reopened an earlier conversation: `terminallm --continue` followed by `/exit` saves nothing again and asks the model nothing. What was said in a session that ended without `/exit` or Ctrl+D, or in a `-p --continue` run (which records no session), is in no summary until a session in which something is said in that conversation ends.
-- For `--continue` and `/resume`, the ten most recent conversations of each working directory are kept in full, **including tool results** (file contents, command output), in `~/.terminallm/memory/resume/`, each in a file readable by you only (on macOS and Linux; on Windows the files rely on your user folder's protection). The one in progress is replaced at each turn and removed by `/clear`; `/resume clear` removes the others.
-- OAuth tokens of remote MCP servers you signed in to are in `~/.terminallm/mcp-tokens.json`, owner-only; `/mcp logout <name>` removes them.
+- For `--continue` and `/resume`, the ten most recent conversations of each working directory are kept in full, **including tool results** (file contents, command output), in `~/.terminallm/memory/resume/`, one file each. The one in progress is replaced at each turn and removed by `/clear`; `/resume clear` removes the others.
+- OAuth tokens of remote MCP servers you signed in to are in `~/.terminallm/mcp-tokens.json`; `/mcp logout <name>` removes them.
 - Everything is stored locally in `~/.terminallm/` (override with `TERMINALLM_HOME`). Session history keeps the text of the conversation, not tool results. Conversation content is sent to Amazon Bedrock in your AWS account, and nowhere else.
 - Turn all of this off with `"memory_enabled": false` in `~/.terminallm/config.json`. No summary, session or conversation is saved from then on; what was saved before stays until you remove it, and `/resume clear` and `/memory clear` still work.
-- What you type at the prompt is kept in `~/.terminallm/input_history`, for the up-arrow key and the suggestions, in a file readable by you only (on macOS and Linux; on Windows it relies on your user folder's protection). A file left there by an older version is made so when a session starts. With `"memory_enabled": false` nothing is added to that file and it is not read: the up-arrow key then only brings back the lines of the session. Delete the file to forget what it holds.
+- What you type at the prompt is kept in `~/.terminallm/input_history`, for the up-arrow key and the suggestions. With `"memory_enabled": false` nothing is added to that file and it is not read: the up-arrow key then only brings back the lines of the session. Delete the file to forget what it holds.
+- On macOS and Linux, `~/.terminallm/` is closed to the other accounts of the machine, and so is each file TerminaLLM writes there: settings, saved approvals, sessions and their summaries, conversations, what you type, tokens, logs of MCP servers. What a version before 0.19.5 left open is closed when the next command starts. On Windows, these files rely on your user folder's protection. Nothing is encrypted: an administrator of the machine can read them, and so can whoever holds a backup of them.
+- A settings folder is for one account, also when you name it with `TERMINALLM_HOME`. The files TerminaLLM writes in that one are closed the same way; the folder itself, if it was there already, keeps the permissions it has, and so do the folders in it and the files you put there yourself (`mcp.json`, `hooks.json`, skills, commands): `chmod 700 "$TERMINALLM_HOME"` closes all of it. An account that cannot read what is kept in a settings folder is refused there (exit code 2): what it saves would take the place of what the other one kept.
+- In two cases the settings, the approvals, the sessions and the logs are written with the permissions of any file, as before 0.19.5: by `sudo terminallm` where it works in your own home folder (as on macOS), and in a settings folder that belongs to another account, such as one made by a first run with `sudo` or by an administrator. `ls -ld ~/.terminallm/` shows whose it is; `sudo chown -R "$(id -un)" ~/.terminallm/` makes it yours, and the next command closes it.
 - `terminallm update` asks pypi.org for the latest version number, only when you type it; the request carries nothing about you, your project or your conversations.
 - `/export` is apart from all of this: it writes a file only when you ask, in the working directory, with ordinary file permissions. The file contains tool results, shortened.
 
@@ -418,7 +421,7 @@ terminallm/
 ├── export.py    # /export: the conversation as a Markdown file
 ├── skills.py    # SKILL.md discovery, project instructions, system prompt
 ├── builtin_skills/<name>/SKILL.md
-├── config.py    # ~/.terminallm/config.json
+├── config.py    # the settings file, and who may read what is kept in ~/.terminallm
 └── ui.py        # terminal rendering (Rich, prompt_toolkit)
 tests/           # pytest suite, no network access needed
 ```

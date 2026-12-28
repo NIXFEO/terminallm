@@ -74,7 +74,9 @@ def parse_skill_text(text: str, default_name: str) -> Optional[Skill]:
 
 def load_skills_from(directory: Path, source: str) -> dict[str, Skill]:
     found: dict[str, Skill] = {}
-    if not directory.is_dir():
+    # os.path: false, not an error, where the account may not look. The .terminallm of a project that is the
+    # home folder of another account is that account's settings folder, which is closed.
+    if not os.path.isdir(directory):
         return found
     for skill_file in sorted(directory.glob("*/SKILL.md")):
         try:
@@ -136,7 +138,7 @@ def load_commands(workdir: Optional[Path]) -> dict[str, Skill]:
     if workdir:
         sources.append((Path(workdir) / ".terminallm" / "commands", "project"))
     for directory, source in sources:
-        if not directory.is_dir():
+        if not os.path.isdir(directory):  # as in load_skills_from
             continue
         for path in sorted(directory.glob("*.md")):
             try:

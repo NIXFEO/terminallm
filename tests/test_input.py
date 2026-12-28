@@ -6,7 +6,7 @@ import pytest
 from prompt_toolkit.document import Document
 from prompt_toolkit.history import FileHistory
 
-from terminallm import cli, ui
+from terminallm import cli, config, ui
 from terminallm.cli import AppState
 from terminallm.config import DEFAULT_CONFIG, config_dir
 from terminallm.skills import load_commands, render_command
@@ -271,7 +271,7 @@ def test_a_history_path_that_is_a_folder_is_left_as_it_is_and_does_not_stop_a_se
     modes = kept.stat().st_mode
     for remember in (True, False):
         ui.get_prompt_session(remember=remember)  # it is not a file: nothing is raised
-    ui._owner_only(str(kept))  # nor by the look that comes before a line is added
+    config.owner_only(str(kept), create=True)  # nor by the look that comes before a line is added
     assert kept.is_dir() and kept.stat().st_mode == modes
 
 
@@ -304,7 +304,7 @@ def test_on_windows_the_modes_of_the_history_file_are_never_set(monkeypatch):
     setting it again at each look could only undo what its owner sets at that instant."""
     changed = []
     kept = an_older_history_file()
-    monkeypatch.setattr(ui, "ON_WINDOWS", True)
+    monkeypatch.setattr(config, "ON_WINDOWS", True)
     monkeypatch.setattr(os, "chmod", lambda path, mode, **how: changed.append(mode))
     history = ui.get_prompt_session().history
     history.append_string("typed now")

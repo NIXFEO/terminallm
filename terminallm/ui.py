@@ -32,7 +32,7 @@ from rich.text import Text
 
 from .agent import AgentEvents
 from .bedrock import visible_text
-from .config import config_dir, ensure_dirs
+from .config import config_dir, ensure_dirs, owner_only
 from .pricing import format_cost
 from .tools import ApprovalRequest
 
@@ -1132,37 +1132,17 @@ class InputCompleter(Completer):
                 yield Completion(path, start_position=-len(fragment))
 
 
-def _owner_only(path: str, create: bool = True) -> None:
-    """Take away what the group and the others may do with this file. Whether
-    its owner may read and write it stays as it is: a file made read-only stays
-    read-only. A file that is missing is made, for its owner only, unless told
-    not to.
-    On macOS and Linux. On Windows a mode only says whether a file is read-only,
-    and nothing changes: the file relies on the protection of the user's folder,
-    like the others kept there.
-    Nothing is raised: what cannot be made or changed is left as it is."""
-    try:
-        if os.path.isfile(path):
-            modes = os.stat(path).st_mode & 0o7777
-            if modes & ~0o600 and not ON_WINDOWS:  # only where there is something to take away
-                os.chmod(path, modes & 0o600)
-        elif create:
-            os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600))
-    except OSError:
-        pass
-
-
 class _PrivateHistory(FileHistory):
     """What was typed at the prompt, for the up-arrow key and the suggestions, in
-    a file that only its owner can read. The file is looked at before each line
-    is added, which makes it when it is missing, and once more after: the line
-    is written by prompt_toolkit, which opens the file by its name, and the file
-    may have been removed and made anew in between."""
+    a file that only its owner can read (`config.owner_only`). The file is looked
+    at before each line is added, which makes it when it is missing, and once
+    more after: the line is written by prompt_toolkit, which opens the file by
+    its name, and the file may have been removed and made anew in between."""
 
     def store_string(self, string: str) -> None:
-        _owner_only(str(self.filename))
+        owner_only(str(self.filename), create=True)
         super().store_string(string)
-        _owner_only(str(self.filename), create=False)
+        owner_only(str(self.filename))
 
 
 def get_prompt_session(completer: Optional[Completer] = None, remember: bool = True) -> PromptSession:
@@ -1175,7 +1155,7 @@ def get_prompt_session(completer: Optional[Completer] = None, remember: bool = T
     kept = str(config_dir() / "input_history")
     if remember:
         ensure_dirs()
-    _owner_only(kept, create=False)
+    owner_only(kept)
     bindings = KeyBindings()
 
     @bindings.add("escape", "enter")

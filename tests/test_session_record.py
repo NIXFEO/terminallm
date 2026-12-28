@@ -240,14 +240,6 @@ def test_a_file_that_cannot_be_put_in_place_leaves_the_one_before_and_nothing_be
     assert target.read_text(encoding="utf-8") == '[\n  "one"\n]'
 
 
-def test_a_file_written_so_has_the_modes_any_file_gets(tmp_path):
-    """Who may read these files is not this change's subject: they are written as before."""
-    target, plain = tmp_path / "sessions.json", tmp_path / "plain.txt"
-    config.write_json_atomic(target, ["one"])
-    plain.write_text("x", encoding="utf-8")
-    assert target.stat().st_mode == plain.stat().st_mode
-
-
 # ── A turn that did not end well, /resume and --continue, a write that fails, a summary as it was written ──
 
 def test_a_turn_interrupted_after_a_tool_call_is_on_record(make_client, tmp_path, monkeypatch):

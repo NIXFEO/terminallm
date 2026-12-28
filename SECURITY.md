@@ -16,6 +16,7 @@ Include what you did, what happened, and the version (`terminallm --version`).
 - A project's `.mcp.json` server starting without the user's approval
 - A repository granting itself a saved permission
 - Credentials or conversation content written or sent somewhere undocumented
+- On macOS or Linux, when `~/.terminallm` belongs to you, a file TerminaLLM keeps there that another ordinary account of the machine can read
 
 ## What is by design
 
