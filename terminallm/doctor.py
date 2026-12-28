@@ -6,7 +6,6 @@ The model checks send three small requests (a few hundred tokens at most).
 
 from __future__ import annotations
 
-import json
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,7 +15,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from . import hooks
 from .bedrock import BedrockClient, describe_error
-from .config import config_file
+from .config import DamagedFile, config_file, damage_report, read_json
 from .mcp_client import load_server_configs
 from .pricing import parse_prices
 
@@ -44,7 +43,7 @@ class Check:
 
 def run(cfg: dict, workdir: Path, client: BedrockClient) -> Iterator[Check]:
     """Yield the checks one by one, so each can be shown as soon as it is known."""
-    yield _settings()
+    yield _settings(bool(cfg.get("memory_enabled", True)))
     yield _hooks()
     yield _mcp(workdir)
 
@@ -120,31 +119,24 @@ def _timed(call, model: str, region: str, profile: str = "") -> Check:
     return Check(OK, "", f"{time.monotonic() - start:.1f} s")
 
 
-def _settings() -> Check:
-    path = config_file()
-    if not path.exists():
-        return Check(OK, "Settings", f"no settings file yet, defaults in use ({path})")
+def _settings(memory_enabled: bool = True) -> Check:
+    """The settings file, and what is wrong in the others that a save puts back whole (`config._saved_whole`)."""
+    path, wrong = config_file(), damage_report(memory_enabled)
     try:
-        stored = json.loads(path.read_text(encoding="utf-8"))
-    except (ValueError, OSError, RecursionError) as e:  # not JSON, or not UTF-8 text
-        return Check(
-            WARN, "Settings", f"{path} cannot be read, defaults in use",
-            f"{e}\nFix the file, or remove it and run /setup.",
-        )
-    if not isinstance(stored, dict):
-        return Check(WARN, "Settings", f"{path} is not a JSON object, defaults in use",
-                     "Fix the file, or remove it and run /setup.")
-    _, price_problems = parse_prices(stored.get("prices"))
-    if price_problems:
-        return Check(WARN, "Settings", str(path), "\n".join(f"{p}: not used." for p in price_problems))
-    return Check(OK, "Settings", str(path))
+        stored = read_json(path, dict)
+    except (OSError, DamagedFile):
+        found = f"{path} cannot be read, defaults in use"
+    else:
+        found = str(path) if path.exists() else f"no settings file yet, defaults in use ({path})"
+        wrong += [f"{p}: not used." for p in parse_prices(stored.get("prices"))[1]]
+    return Check(WARN if wrong else OK, "Settings", found, "\n".join(wrong))
 
 
 def _hooks() -> Check:
     try:
         found = hooks.load_hooks()
     except hooks.HookConfigError as e:
-        return Check(FAIL, "Hooks", "", f"{e}\nTerminaLLM does not start until the file is fixed or removed.")
+        return Check(FAIL, "Hooks", "", f"{e}\nTerminaLLM does not start until it is fixed or removed.")
     return Check(OK, "Hooks", f"{len(found)} declared" if found else "none declared")
 
 

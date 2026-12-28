@@ -89,7 +89,7 @@ terminallm -p "Which file defines the CLI arguments?" --json | jq -r .result
 }
 ```
 
-`ok` is false, with the reason in `error`, when the request failed or stopped at `max_turns`; the exit code is then 1, or 2 when nothing was sent (an empty prompt, `--resume`, a settings folder your account cannot read). When Ctrl+C ended the run, `error` is `Interrupted.` and the exit code is 130 (it was 1 up to 0.19.3 when the key fell during the answer); a run interrupted while it is still loading, in its first tenth of a second or so, writes no object: go by the exit code (130; in the very first instants, where Python itself is interrupted, it can be 1). `cost_usd` is filled when you set a price for the model (see Costs). `tools` lists the tool calls in order; those of a sub-agent are not included.
+`ok` is false, with the reason in `error`, when the request failed or stopped at `max_turns`; the exit code is then 1, or 2 when nothing was sent (an empty prompt, `--resume`, a `hooks.json` that is wrong or cannot be reached, a settings folder your account cannot read). When Ctrl+C ended the run, `error` is `Interrupted.` and the exit code is 130 (it was 1 up to 0.19.3 when the key fell during the answer); a run interrupted while it is still loading, in its first tenth of a second or so, writes no object: go by the exit code (130; in the very first instants, where Python itself is interrupted, it can be 1). `cost_usd` is filled when you set a price for the model (see Costs). `tools` lists the tool calls in order; those of a sub-agent are not included.
 
 ### Checking your set-up
 
@@ -97,7 +97,7 @@ terminallm -p "Which file defines the CLI arguments?" --json | jq -r .result
 terminallm doctor
 ```
 
-It checks, one line each: your settings file, hooks and MCP declarations, AWS credentials, that the model answers, that streaming works, that the model calls a tool when asked, and whether your identity may list models. Whatever is wrong comes with what to do about it. The model checks send three small requests (a few hundred tokens at most). The exit code is 1 when something essential fails, and 2 when nothing was checked because your account cannot read the settings folder, so it can be used in a script. `/doctor` does the same from inside a session.
+It checks, one line each: your settings file (with the saved approvals, and the sessions and their summaries when memory is on), hooks and MCP declarations, AWS credentials, that the model answers, that streaming works, that the model calls a tool when asked, and whether your identity may list models. Whatever is wrong comes with what to do about it. The model checks send three small requests (a few hundred tokens at most). The exit code is 1 when something essential fails, and 2 when nothing was checked because your account cannot read the settings folder, so it can be used in a script. `/doctor` does the same from inside a session.
 
 ### Staying up to date
 
@@ -172,7 +172,7 @@ Rules saved with `p` live in `~/.terminallm/permissions.json`, keyed by folder, 
 
 ### Undoing changes
 
-`/undo` puts back every file the model changed in the last turn: edited files get their previous content, files it created are removed. Type it again to go one turn further back (up to 20 turns of the current session). A file that changed again since, by you or by a command, is left alone. Only the file tools are covered: what a shell command or an MCP tool did is not undone. The model is told about the undo with your next message in the conversation where it made the change.
+`/undo` puts back every file the model changed in the last turn: edited files get their previous content, files it created are removed. Type it again to go one turn further back (up to 20 turns of the current session). A file that changed again since, by you or by a command, is left alone. When a file cannot be written whole, by the model or by `/undo` (a full disk), it is left as it was; one that `/undo` could not put back is not tried again, so free some room before you type it. Only the file tools are covered: what a shell command or an MCP tool did is not undone. The model is told about the undo with your next message in the conversation where it made the change.
 
 ### Plan mode
 
@@ -232,7 +232,7 @@ A hook is a command of yours that runs before or after tool calls: a guard that 
 - The command runs through the shell, in the working directory. It receives the call as JSON on standard input: `event`, `tool`, `input`, `workdir`, plus `result` and `is_error` after the call. `TERMINALLM_HOOK_EVENT` and `TERMINALLM_TOOL` are set in its environment.
 - A `before_tool` hook that exits with 0 lets the call go on. Any other exit code, a timeout or a command that cannot start **blocks the call**: the tool does not run, you are not asked to approve it, and the model is told why with whatever the hook printed. This also holds with `--yes` and for sub-agents.
 - An `after_tool` hook cannot undo the call. When it exits with 0 its output is dropped; otherwise its output is added to what the model reads, which is how a linter's findings reach it.
-- Hooks are read once at start-up; `/hooks` lists them. If `hooks.json` is there but wrong, TerminaLLM refuses to start: a guard is never skipped silently.
+- Hooks are read once at start-up; `/hooks` lists them. If `hooks.json` is there but wrong, or if it or the settings folder is a link to a place that is not there (a disk that is not mounted), TerminaLLM refuses to start: a guard is never skipped silently. One thing it cannot tell: a folder that `TERMINALLM_HOME` names and that does not exist counts as a new one, without hooks.
 - Only your own file counts. A project cannot bring hooks, and a `hooks.json` inside one is ignored.
 
 A guard that refuses `rm -rf` and `git push`:
@@ -346,7 +346,7 @@ If the same conversation is open in two terminals, or continued in the meantime 
 | `/memory`, `/memory clear [all]` | Show or clear project memory |
 | `/history` | Recent sessions in this project |
 | `/usage` | Token usage for the session, and its estimated cost when you set prices |
-| `/config`, `/setup` | Show settings; set AWS profile, region and model |
+| `/config`, `/setup` | Show settings; set AWS profile, region and model (Ctrl+C at a question: nothing changes) |
 | `/model <id>`, `/tokens <n>` | Change model or max output tokens |
 | `/plan`, `/plan off` | Plan mode on or off |
 | `/todos` | Show the model's task list |
@@ -368,8 +368,10 @@ If the same conversation is open in two terminals, or continued in the meantime 
 - Turn all of this off with `"memory_enabled": false` in `~/.terminallm/config.json`. No summary, session or conversation is saved from then on; what was saved before stays until you remove it, and `/resume clear` and `/memory clear` still work.
 - What you type at the prompt is kept in `~/.terminallm/input_history`, for the up-arrow key and the suggestions. With `"memory_enabled": false` nothing is added to that file and it is not read: the up-arrow key then only brings back the lines of the session. Delete the file to forget what it holds.
 - On macOS and Linux, `~/.terminallm/` is closed to the other accounts of the machine, and so is each file TerminaLLM writes there: settings, saved approvals, sessions and their summaries, conversations, what you type, tokens, logs of MCP servers. What a version before 0.19.5 left open is closed when the next command starts. On Windows, these files rely on your user folder's protection. Nothing is encrypted: an administrator of the machine can read them, and so can whoever holds a backup of them.
-- A settings folder is for one account, also when you name it with `TERMINALLM_HOME`. The files TerminaLLM writes in that one are closed the same way; the folder itself, if it was there already, keeps the permissions it has, and so do the folders in it and the files you put there yourself (`mcp.json`, `hooks.json`, skills, commands): `chmod 700 "$TERMINALLM_HOME"` closes all of it. An account that cannot read what is kept in a settings folder is refused there (exit code 2): what it saves would take the place of what the other one kept.
+- A settings folder is for one account, also when you name it with `TERMINALLM_HOME`. The files TerminaLLM writes in that one are closed the same way; the folder itself, if it was there already, keeps the permissions it has, and so do the folders in it and the files you put there yourself (`mcp.json`, `hooks.json`, skills, commands): `chmod 700 "$TERMINALLM_HOME"` closes all of it. An account that cannot read what is kept in a settings folder is refused there (exit code 2).
 - In two cases the settings, the approvals, the sessions and the logs are written with the permissions of any file, as before 0.19.5: by `sudo terminallm` where it works in your own home folder (as on macOS), and in a settings folder that belongs to another account, such as one made by a first run with `sudo` or by an administrator. `ls -ld ~/.terminallm/` shows whose it is; `sudo chown -R "$(id -un)" ~/.terminallm/` makes it yours, and the next command closes it.
+- `config.json`, `permissions.json`, `memory/sessions.json` and `memory/long_term.json` are never written over when they cannot be read. A line at the start of a session names one that is damaged, or that is a link to a place that is not there, and says what is wrong: what it holds is not used, and nothing is saved in it until you fix or remove it. Once it is fixed, things are saved in it again, and what it holds is used from the next start on. (A file with nothing in it counts as missing, and `/memory clear all` replaces a damaged file of summaries.)
+- What cannot be saved there, on a full disk or in a folder that is read-only, never ends a session: a warning says what was not saved and why. A setting, or an approval answered with `p`, then holds for the session only. A session that could not be recorded is said when it ends. An input history that cannot be opened is said at the start: what you type is then known to the session only. On a full disk what you type is not kept for later sessions either, and nothing says so.
 - `terminallm update` asks pypi.org for the latest version number, only when you type it; the request carries nothing about you, your project or your conversations.
 - `/export` is apart from all of this: it writes a file only when you ask, in the working directory, with ordinary file permissions. The file contains tool results, shortened.
 
@@ -387,6 +389,10 @@ If the same conversation is open in two terminals, or continued in the meantime 
 | `prompt_caching` | false | Add explicit cache points (after the system prompt and after the tool list), for models that support them; checked with Amazon Nova. A model that only takes the first one keeps it. A model that refuses them gets the request again without them, and the option is turned off for the session with a warning. Some models cache automatically without it |
 | `tools_enabled`, `memory_enabled`, `streaming` | true | Feature switches |
 | `prices` | none | Your prices per model, to see costs (below) |
+
+A value of the wrong kind (`"max_turns": "many"`) is not used: a line at the start says so, and the default applies (a mistake in `prices` is named by `/usage` and `terminallm doctor` instead). It stays in the file until you correct it. The switches take `true` or `false` without quotes: `"no"` counts as true. When the file is not valid JSON (one comma too many is enough), none of it is used, `"memory_enabled": false` included, and it is left as it is until you correct it: the line at the start says what is wrong.
+
+A command that changes settings (`/model`, `/tokens`, `/skill`, `/setup`) writes the ones it sets, and leaves the others as the file has them: you can correct the file while a session is open. `/setup` sets the profile, the region and the model: Enter at one of its questions writes the value it shows, not the one you put in the file since the session started. A setting that the file does not name is added with its default. What you write there is used from the next start on.
 
 ### Costs
 

@@ -278,8 +278,11 @@ def test_a_word_said_in_a_continued_conversation_is_on_record_from_that_turn_on(
 def test_a_write_that_fails_or_is_interrupted_leaves_nothing_beside_the_file(tmp_path, monkeypatch):
     target = tmp_path / "sessions.json"
     config.write_json_atomic(target, ["one"])
-    with pytest.raises(UnicodeEncodeError):  # the text cannot be written: the temporary file was made already
-        config.write_json_atomic(target, ["\udce9"])
+    with monkeypatch.context() as full:  # the temporary file was made already
+        full.setattr(os, "replace", lambda src, dst: (_ for _ in ()).throw(OSError(28, "No space left on device", src)))
+        with pytest.raises(OSError) as failed:
+            config.write_json_atomic(target, ["two"])
+    assert failed.value.filename == str(target)  # the file that is known, not the one made beside it
     assert sorted(path.name for path in tmp_path.iterdir()) == ["sessions.json"]
 
     def interrupted(src, dst):
@@ -302,19 +305,20 @@ def test_history_shows_a_summary_as_it_was_written_and_marks_a_long_one(capsys):
     assert "fix [bold]the[/bold] parser" in shown and "... (in progress)" in shown
 
 
-# ── What the five fixes are for (one test each) ──────────────────────────────
+# ── What must keep holding of the record (one test each) ─────────────────────
 
-def test_a_record_whose_text_cannot_be_written_does_not_stop_the_turn_either(make_client, tmp_path, monkeypatch):
-    """A byte that was no text, typed or pasted at the input line, reaches the program as a character that
-    UTF-8 cannot write. The save for --continue takes it; the record is skipped, and the session goes on."""
+def test_a_byte_that_is_no_text_is_on_record_as_it_was_typed(make_client, tmp_path, monkeypatch):
+    """Typed or pasted at the input line, it reaches the program as a character that UTF-8 cannot write.
+    The file holds it escaped, and gives it back."""
     monkeypatch.chdir(tmp_path)
     state = cli.AppState(dict(DEFAULT_CONFIG), {}, tmp_path, cli.Permissions(mode="deny"))
     client, _ = make_client([ANSWER, ANSWER])
     state.client = state.agent.client = client
     state.recording = True
-    assert cli.send("caf\udce9 au lait", state, cli.PrintEvents()) is not None and recorded() == []
-    assert cli.send("and then?", state, cli.PrintEvents()) is not None and recorded() == []
-    assert [path.name for path in config.memory_dir().iterdir() if path.is_file()] == []
+    assert cli.send("caf\udce9 au lait", state, cli.PrintEvents()) is not None
+    assert cli.send("and then?", state, cli.PrintEvents()) is not None
+    assert recorded() == [(["caf\udce9 au lait", "and then?"], None, False)]
+    assert memory._sessions_file().read_bytes().isascii()
 
 
 def test_a_record_that_clear_could_not_remove_goes_when_the_session_ends(make_client, tmp_path, monkeypatch):
@@ -450,8 +454,9 @@ def test_only_the_names_a_write_makes_are_removed_and_only_old_ones(tmp_path):
     assert target.read_text(encoding="utf-8") == '[\n  "one"\n]'
 
 
-@pytest.mark.parametrize("content", ["{not json", '{"a": 1}', ""])
-def test_a_file_that_is_not_a_list_is_an_empty_list_at_a_turn(tmp_path, content):
+@pytest.mark.parametrize("content", ["", " \n", "\0" * 64])
+def test_a_file_with_nothing_in_it_is_an_empty_list_at_a_turn(tmp_path, content):
+    """A machine that stopped may leave one so. (One that holds something else: test_damaged_files.py.)"""
     workdir = str(tmp_path.resolve())
     memory.keep_session(memory.new_session(workdir), said("before", "ok"))
     memory._sessions_file().write_text(content, encoding="utf-8")

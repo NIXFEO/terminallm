@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Optional
 
 from .agent import COMPACT_PREFIX
-from .config import ensure_dirs, memory_dir, private_dir, write_json_atomic
+from .config import DamagedFile, ensure_dirs, memory_dir, private_dir, read_json, write_json_atomic
 
 MAX_SESSIONS = 50
 MAX_LONG_TERM = 100
@@ -41,36 +41,29 @@ def _now() -> str:
     return datetime.now().isoformat(timespec="seconds")
 
 
-def _load(path: Path) -> list[dict]:
-    if not path.exists():
-        return []
+def _load(path: Path) -> list:
+    """The list on disk, only to look at it: a file that cannot be used is an empty one
+    here. A writer that puts the list back changed reads it with `read_json`, which
+    raises then: written back, an empty list would remove every other record."""
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, list) else []
-    except (json.JSONDecodeError, OSError):
+        return read_json(path, list)
+    except (OSError, DamagedFile):
         return []
 
 
-def _load_to_change(path: Path) -> list[dict]:
-    """The list as it is on disk, for a writer that puts it back changed. A file that
-    is there but cannot be read at this moment is an error, not an empty list:
-    writing that back would remove the records of every other session. No file, or
-    text that is not JSON, is an empty list, as for _load; bytes that are not text
-    are an error for both."""
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (FileNotFoundError, json.JSONDecodeError):
-        return []
-    return data if isinstance(data, list) else []
-
-
-def _save(path: Path, entries: list[dict]) -> None:
+def _save(path: Path, entries: list) -> None:
     ensure_dirs()
     write_json_atomic(path, entries)
 
 
-def _same_project(entry: dict, workdir: str) -> bool:
-    return entry.get("workdir") == workdir
+def _same_project(entry, workdir: str) -> bool:
+    """Whether an entry of the list is a record of this project. One that is no record at all is nobody's."""
+    return isinstance(entry, dict) and entry.get("workdir") == workdir
+
+
+def _text(value) -> str:
+    """A field of a record, when it holds the text it should."""
+    return value if isinstance(value, str) else ""
 
 
 # ── Sessions ─────────────────────────────────────────────────────────────────
@@ -113,10 +106,9 @@ def keep_session(session: dict, messages: list[dict]) -> None:
     It takes nobody's place: the file may hold one record more than the limit
     while a session goes on, or after one that was cut short. /clear may yet
     remove this record, and what it had pushed out could not be brought back.
-    And a file that cannot be read at this moment is an error here (the record
-    is tried again at the next turn that is kept), not an empty list to which
-    this session alone would be written back."""
-    _record(session, messages, MAX_SESSIONS + 1, _load_to_change)
+    A file that cannot be used at this moment is an error (`read_json`): the
+    record is tried again at the next turn that is kept."""
+    _record(session, messages, MAX_SESSIONS + 1)
 
 
 def close_session(session: dict, messages: list[dict], summary: Optional[str] = None) -> None:
@@ -124,21 +116,21 @@ def close_session(session: dict, messages: list[dict], summary: Optional[str] = 
     session["ended_at"] = _now()
     if summary:
         session["summary"] = summary
-    _record(session, messages, MAX_SESSIONS, _load)
+    _record(session, messages, MAX_SESSIONS)
 
 
 def drop_session(session_id: str) -> None:
     """Remove the record of a session, when it has one: nothing said in it is left to record."""
-    sessions = _load_to_change(_sessions_file())
+    sessions = read_json(_sessions_file(), list)
     others = [s for s in sessions if not (isinstance(s, dict) and s.get("id") == session_id)]
     if len(others) != len(sessions):
         _save(_sessions_file(), others)
 
 
-def _record(session: dict, messages: list[dict], limit: int, read) -> None:
+def _record(session: dict, messages: list[dict], limit: int) -> None:
     session["messages"] = transcript(messages)
     mine = session["id"]
-    sessions = [s for s in read(_sessions_file()) if not (isinstance(s, dict) and s.get("id") == mine)]
+    sessions = [s for s in read_json(_sessions_file(), list) if not (isinstance(s, dict) and s.get("id") == mine)]
     sessions.append(session)
     _save(_sessions_file(), sessions[-limit:])
 
@@ -146,16 +138,22 @@ def _record(session: dict, messages: list[dict], limit: int, read) -> None:
 # ── Long-term memory ─────────────────────────────────────────────────────────
 
 def add_long_term_entry(summary: str, workdir: str, skill: Optional[str] = None) -> None:
-    entries = _load(_long_term_file())
+    entries = read_json(_long_term_file(), list)
     entries.append({"date": _now(), "workdir": workdir, "skill": skill, "summary": summary})
     _save(_long_term_file(), entries[-MAX_LONG_TERM:])
 
 
 def clear_long_term(workdir: Optional[str] = None) -> int:
     """Clear long-term memory for one project, or everything if workdir is None.
-    Returns the number of entries removed."""
-    entries = _load(_long_term_file())
-    kept = [e for e in entries if workdir is not None and not _same_project(e, workdir)]
+    Returns the number of entries removed. For everything, what the file holds
+    does not matter: one that is damaged is replaced too."""
+    if workdir is None:
+        entries, kept = _load(_long_term_file()), []
+    else:
+        entries = read_json(_long_term_file(), list)
+        kept = [e for e in entries if not _same_project(e, workdir)]
+        if len(kept) == len(entries):
+            return 0
     _save(_long_term_file(), kept)
     return len(entries) - len(kept)
 
@@ -166,9 +164,9 @@ def build_memory_context(workdir: str, max_sessions: int = 3, max_lt_entries: in
     """Memory block for the system prompt. Only this project's memory is used."""
     parts = []
 
-    lt = [e for e in _load(_long_term_file()) if _same_project(e, workdir)][-max_lt_entries:]
+    lt = [e for e in _load(_long_term_file()) if _same_project(e, workdir) and _text(e.get("summary"))]
     if lt:
-        lines = [f"- [{e.get('date', '')[:10]}] {e.get('summary', '')}" for e in lt]
+        lines = [f"- [{_text(e.get('date'))[:10]}] {e['summary']}" for e in lt[-max_lt_entries:]]
         parts.append("## Earlier work in this project\n" + "\n".join(lines))
 
     recent = [s for s in _load(_sessions_file()) if _same_project(s, workdir)][-max_sessions:]
@@ -176,9 +174,9 @@ def build_memory_context(workdir: str, max_sessions: int = 3, max_lt_entries: in
     for s in recent:
         if s.get("summary"):
             continue  # already covered by the long-term entry
-        first = _first_user_text(s.get("messages", []))
+        first = _first_user_text(s.get("messages"))
         if first:
-            lines.append(f"- [{s.get('started_at', '')[:10]}] {first}")
+            lines.append(f"- [{_text(s.get('started_at'))[:10]}] {first}")
     if lines:
         parts.append("## Recent sessions without a summary (first request)\n" + "\n".join(lines))
 
@@ -190,9 +188,9 @@ def build_memory_context(workdir: str, max_sessions: int = 3, max_lt_entries: in
     )
 
 
-def _first_user_text(messages: list[dict]) -> str:
-    for m in messages:
-        if m.get("role") == "user" and isinstance(m.get("content"), str):
+def _first_user_text(messages) -> str:
+    for m in messages if isinstance(messages, list) else []:
+        if isinstance(m, dict) and m.get("role") == "user" and isinstance(m.get("content"), str):
             text = m["content"].strip().replace("\n", " ")
             return text[:120] + ("..." if len(text) > 120 else "")
     return ""
@@ -209,15 +207,16 @@ def build_summary_prompt(messages: list[dict]) -> str:
 
 def format_history_display(workdir: str, max_sessions: int = 10, current: str = "") -> list[dict]:
     """The sessions on record for this folder, most recent first. `current` is the id
-    of the session that asks: it is on record from its first turn on, and is marked."""
-    sessions = [s for s in _load(_sessions_file()) if _same_project(s, workdir)][-max_sessions:]
+    of the session that asks: it is on record from its first turn on, and is marked.
+    Raises, as `read_json` does, where the file cannot be used: that is not "no session"."""
+    sessions = [s for s in read_json(_sessions_file(), list) if _same_project(s, workdir)][-max_sessions:]
     return [
         {
-            "id": s.get("id", "?"),
-            "date": s.get("started_at", "")[:16].replace("T", " "),
-            "skill": s.get("skill") or "-",
-            "messages": len(s.get("messages", [])),
-            "summary": s.get("summary") or _first_user_text(s.get("messages", [])) or "(empty)",
+            "id": _text(s.get("id")) or "?",
+            "date": _text(s.get("started_at"))[:16].replace("T", " "),
+            "skill": _text(s.get("skill")) or "-",
+            "messages": len(s["messages"]) if isinstance(s.get("messages"), list) else 0,
+            "summary": _text(s.get("summary")) or _first_user_text(s.get("messages")) or "(empty)",
             "in_progress": bool(current) and s.get("id") == current,
         }
         for s in reversed(sessions)

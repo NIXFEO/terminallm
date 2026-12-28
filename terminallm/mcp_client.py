@@ -37,7 +37,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
-from .config import config_dir, file_mode, owner_only, private_dir
+from .config import config_dir, file_mode, leads_nowhere, owner_only, private_dir
 
 CONNECT_TIMEOUT = 30
 ENDING_TIMEOUT = 8  # seconds given to the servers whose start was given up to be ended, when the servers are closed
@@ -133,11 +133,16 @@ def load_server_configs(workdir: Optional[Path]) -> tuple[list[ServerConfig], li
     if workdir:
         sources.append((Path(workdir) / ".mcp.json", "project"))
     for path, source in sources:
-        if not path.is_file():
-            continue
         try:
+            path.stat()  # an error in a folder that is closed, where `is_file` may only say no
+            if not path.is_file():
+                continue
             data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as e:
+        except (FileNotFoundError, NotADirectoryError):
+            if nowhere := leads_nowhere(path):
+                problems.append(nowhere)
+            continue
+        except (OSError, ValueError, RecursionError) as e:  # closed, not JSON, or not even text
             problems.append(f"{path.name}: cannot be read ({e})")
             continue
         servers, issues = parse_config(data, source)

@@ -8,7 +8,7 @@ import sys
 import unicodedata
 import webbrowser
 from pathlib import Path
-from typing import Callable, NamedTuple, Optional
+from typing import Callable, Iterable, NamedTuple, Optional
 
 from prompt_toolkit import PromptSession
 from prompt_toolkit.auto_suggest import AutoSuggestFromHistory
@@ -31,8 +31,8 @@ from rich.table import Table
 from rich.text import Text
 
 from .agent import AgentEvents
-from .bedrock import visible_text
-from .config import config_dir, ensure_dirs, owner_only
+from .bedrock import plain_text, visible_text
+from .config import config_dir, owner_only, private_dir
 from .pricing import format_cost
 from .tools import ApprovalRequest
 
@@ -145,6 +145,11 @@ def print_warning(msg: str) -> None:
     console.print(f"[bold yellow]![/bold yellow] {escape(str(msg))}", emoji=False)
 
 
+def print_rule_not_saved(e: Exception) -> None:
+    """After the answer "always in this project": the action goes on, the rule is for the session."""
+    print_warning(f"This rule could not be saved, so it holds for this session only: {e}")
+
+
 def print_interrupted(msg: str) -> None:
     """The one line of a command that Ctrl+C ends. It starts on a line of its own:
     the key may have been pressed in the middle of what was being printed."""
@@ -240,7 +245,7 @@ def print_history_table(sessions: list[dict]) -> None:
         shown = Text(summary[:80] + ("..." if len(summary) > 80 else ""))
         if s.get("in_progress"):
             shown.append("  (in progress)", style="green")
-        table.add_row(s["id"], s["date"], s["skill"], str(s["messages"]), shown)
+        table.add_row(Text(s["id"]), Text(s["date"]), Text(s["skill"]), str(s["messages"]), shown)
     console.print(table)
 
 
@@ -1137,12 +1142,34 @@ class _PrivateHistory(FileHistory):
     a file that only its owner can read (`config.owner_only`). The file is looked
     at before each line is added, which makes it when it is missing, and once
     more after: the line is written by prompt_toolkit, which opens the file by
-    its name, and the file may have been removed and made anew in between."""
+    its name, and the file may have been removed and made anew in between.
+    A file that cannot be used never stops the input line, which then knows the
+    lines of the session, and those of the file where it can still be read
+    (`check` says why, for the start of a session)."""
+
+    def check(self) -> None:
+        """Raises the OSError of a file that cannot be opened to be read and written. A full disk is not seen here."""
+        try:
+            open(self.filename, "r+b").close()
+        except FileNotFoundError:  # it is made with the first line typed, not before
+            folder = os.path.dirname(os.path.realpath(self.filename))  # where it leads, when it is a link
+            os.stat(folder)  # an error when there is no such folder
+            if not os.access(folder, os.W_OK | os.X_OK):
+                raise PermissionError(13, "Permission denied", folder) from None
+
+    def load_history_strings(self) -> Iterable[str]:
+        try:
+            yield from super().load_history_strings()
+        except OSError:
+            pass
 
     def store_string(self, string: str) -> None:
-        owner_only(str(self.filename), create=True)
-        super().store_string(string)
-        owner_only(str(self.filename))
+        try:
+            owner_only(str(self.filename), create=True)
+            super().store_string(plain_text(string))
+            owner_only(str(self.filename))
+        except OSError:
+            pass
 
 
 def get_prompt_session(completer: Optional[Completer] = None, remember: bool = True) -> PromptSession:
@@ -1152,9 +1179,14 @@ def get_prompt_session(completer: Optional[Completer] = None, remember: bool = T
     file is neither read nor written: the up-arrow only knows the lines of the
     session, and no folder is made for it. A file that is there already, left
     by an older version, is made its owner's only in both cases."""
-    kept = str(config_dir() / "input_history")
+    kept, history = str(config_dir() / "input_history"), InMemoryHistory()
     if remember:
-        ensure_dirs()
+        try:
+            private_dir(config_dir())
+            history = _PrivateHistory(kept)
+            history.check()
+        except OSError as e:  # the file, or the settings folder that cannot be made
+            print_warning(f"What you type at the prompt is not kept for later sessions: {e}")
     owner_only(kept)
     bindings = KeyBindings()
 
@@ -1163,7 +1195,7 @@ def get_prompt_session(completer: Optional[Completer] = None, remember: bool = T
         event.current_buffer.insert_text("\n")
 
     return PromptSession(
-        history=_PrivateHistory(kept) if remember else InMemoryHistory(),
+        history=history,
         auto_suggest=AutoSuggestFromHistory(),
         completer=completer,
         complete_while_typing=True,
@@ -1230,21 +1262,23 @@ def read_multiline_input(session: PromptSession) -> str:
 
 def load_file_content(path_str: str) -> Optional[tuple[str, str, str]]:
     """Read a file for /file. Returns (content, extension, resolved path)."""
-    path = Path(path_str.strip()).expanduser().resolve()
-    if not path.exists():
-        print_error(f"File not found: {path}")
-        return None
-    if not path.is_file():
-        print_error(f"Not a file: {path}")
-        return None
-    if path.stat().st_size > 500_000:
-        print_error("File too large (max 500 KB).")
-        return None
+    path = Path(path_str.strip())
     try:
-        return path.read_text(encoding="utf-8"), path.suffix.lstrip(".") or "text", str(path)
-    except (OSError, UnicodeDecodeError) as e:
+        path = path.expanduser().resolve()
+        size = path.stat().st_size  # an error in a folder that is closed, where `exists` may only say no
+        if not path.is_file():
+            print_error(f"Not a file: {path}")
+        elif size > 500_000:
+            print_error("File too large (max 500 KB).")
+        else:
+            return path.read_text(encoding="utf-8"), path.suffix.lstrip(".") or "text", str(path)
+    except (FileNotFoundError, NotADirectoryError):
+        print_error(f"File not found: {path}")
+    except (OSError, ValueError, RuntimeError) as e:
+        # Closed, in a folder that is closed, not text; or what was typed names no file at all: too
+        # long, "~" with an account that does not exist, a link that leads to itself.
         print_error(f"Cannot read file: {e}")
-        return None
+    return None
 
 
 def format_file_message(path_str: str, content: str, ext: str) -> str:

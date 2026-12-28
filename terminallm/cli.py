@@ -18,7 +18,16 @@ from rich.text import Text
 from . import __version__, export, hooks, memory, pricing, ui
 from .agent import Agent, AgentEvents, CompactError, TurnResult
 from .bedrock import PROFILE_IS_A_NAME, BedrockClient, describe_error, profiles_found, visible_text
-from .config import DEFAULT_CONFIG, closed_to_us, config_dir, config_file, keep_private, load_config, save_config
+from .config import (
+    DEFAULT_CONFIG,
+    closed_to_us,
+    config_dir,
+    config_file,
+    damage_report,
+    keep_private,
+    load_config,
+    save_config,
+)
 from .skills import (
     Skill,
     SkillRegistry,
@@ -78,7 +87,6 @@ class AppState:
         persist_resume: bool = True,
         plan: bool = False,
     ):
-        self.saved_cfg = saved_cfg            # what is persisted
         self.cfg = {**saved_cfg, **overrides}  # what is in effect for this run
         self.workdir = workdir.resolve()
         self.tools_enabled: bool = bool(self.cfg.get("tools_enabled", True))
@@ -119,6 +127,8 @@ class AppState:
         self.agent.compact_threshold = int(self.cfg.get("compact_threshold") or 0)
         self.session = memory.new_session(str(self.workdir))
         self.recording = False  # an interactive session is recorded as it goes; the print mode records none
+        self.on_record = False  # it has a record in the project's memory
+        self.unrecorded = False  # its record could not be written when it ended
         self.memory_context = memory.build_memory_context(str(self.workdir)) if self.memory_enabled else ""
         # The conversation in progress is saved under an id of its own, so that
         # several of them can be kept for this folder (--continue, /resume).
@@ -144,10 +154,17 @@ class AppState:
             self.set_skill(skill, persist=False)
 
     def set_option(self, key: str, value) -> None:
-        """Change a setting for this run and persist it."""
-        self.cfg[key] = value
-        self.saved_cfg[key] = value
-        save_config(self.saved_cfg)
+        self.set_options({key: value})
+
+    def set_options(self, changed: dict) -> None:
+        """Change settings for this run and persist them: what else the file holds stays as
+        it is there. Where it cannot be written, or holds what a save would lose, they last
+        for the session."""
+        self.cfg.update(changed)
+        try:
+            save_config(changed)
+        except (OSError, ValueError) as e:
+            ui.print_warning(f"Not saved, so it holds for this session only: {e}")
 
     def rebuild_client(self) -> None:
         self.client = BedrockClient(self.cfg)
@@ -422,35 +439,60 @@ class AppState:
         /clear, the record goes too. Like the save for --continue, a record that
         cannot be written, read or encoded does not stop the session: it is
         tried again at the next turn that is kept, and when the session ends."""
-        if not (self.recording and self.memory_enabled):
-            return
+        self._put_on_record()
+
+    def _put_on_record(self) -> Optional[Exception]:
+        """The work of record_session. Returns what stopped it, for the end of the session to say."""
+        said = self._said()
+        if not (self.recording and self.memory_enabled and (said or self.on_record)):
+            return None
+        # Said before the write: Ctrl+C may come right after it, and the record is there then.
+        before, self.on_record = self.on_record, True
         try:
-            said = self._said()
             if said:
                 memory.keep_session(self.session, said)
             else:
                 memory.drop_session(self.session["id"])
-        except (OSError, ValueError, TypeError, RecursionError):
-            pass  # what the save for --continue takes too: see checkpoint
+        except (OSError, ValueError, TypeError, RecursionError) as e:  # as for the save for --continue: see checkpoint
+            self.on_record = before
+            return e
+        self.on_record = bool(said)
+        return None
 
     def save_session(self, summarize: bool) -> Optional[str]:
-        """Persist the session. Returns a warning message if the summary failed."""
+        """Record the session at its end, with its summary. Returns why it has none, when
+        it was to have one. What cannot be written is said here and stops nothing
+        else; `unrecorded` then tells that the session is not on record as it ended."""
         said = self._said()
         if not said or not self.memory_enabled:
             return None
-        summary, warning = None, None
+        summary, skipped, reason = None, False, ""
         if summarize:
             try:
                 summary = self.client.complete_text(memory.build_summary_prompt(said))
+                reason = "" if summary else "the model returned no text"
             except KeyboardInterrupt:
-                warning = "Summary skipped."
+                skipped = True
             except Exception as e:  # noqa: BLE001 - saving must not fail because of the summary
                 reason = describe_error(e, self.client.model_id, profile=self.client.profile or "")
-                warning = f"Session saved without a summary: {reason}"
         if summary:
-            memory.add_long_term_entry(summary, str(self.workdir), self.skill_name)
-        memory.close_session(self.session, said, summary or None)
-        return warning
+            self._remember("The summary of this session", memory.add_long_term_entry,
+                           summary, str(self.workdir), self.skill_name)
+        # On record from an earlier turn on, it stays there as it was then, without its summary.
+        what = "The end of this session" if self.on_record else "This session"
+        self.unrecorded = not self._remember(what, memory.close_session, self.session, said, summary or None)
+        if reason:
+            return f"{'No summary was written' if self.unrecorded else 'Session saved without a summary'}: {reason}"
+        return "Summary skipped." if skipped else None
+
+    def _remember(self, what: str, write, *args) -> bool:
+        """One of the writes at the end of a session. Returns whether it was done; the user is told when it was not."""
+        try:
+            write(*args)
+        except (OSError, ValueError, TypeError, RecursionError) as e:
+            ui.print_warning(f"{what} could not be added to this project's memory: {e}")
+            return False
+        return True
 
 
 # ── Sending a message ────────────────────────────────────────────────────────
@@ -750,17 +792,27 @@ def handle_command(cmd: str, state: AppState, events: AgentEvents) -> bool:
 
     elif verb == "/permissions":
         if arg.lower() == "clear":
-            state.permissions.clear()
-            ui.print_success("All \"always allow\" rules removed for this project.")
+            try:
+                state.permissions.clear()
+            except (OSError, ValueError) as e:
+                ui.print_warning(
+                    "The \"always allow\" rules no longer apply in this session, but those saved for this project "
+                    f"could not be removed, and may apply again in the next one: {e}"
+                )
+            else:
+                ui.print_success("All \"always allow\" rules removed for this project.")
         else:
-            saved = sorted(state.permissions.saved)
-            session_only = sorted(state.permissions.always - state.permissions.saved)
-            ui.print_permission_rules(session_only, saved)
+            saved = state.permissions.saved
+            ui.print_permission_rules(sorted(state.permissions.always - saved), sorted(saved))
 
     elif verb == "/mcp":
         if arg.lower() == "logout":
             if len(parts) > 2:
-                ui.print_info(state.mcp_logout(parts[2].strip()))
+                name = parts[2].strip()
+                try:
+                    ui.print_info(state.mcp_logout(name))
+                except OSError as e:
+                    ui.print_error(f"Could not sign out of '{name}': {e}")
             else:
                 ui.print_error("Usage: /mcp logout <server>")
         else:
@@ -772,17 +824,26 @@ def handle_command(cmd: str, state: AppState, events: AgentEvents) -> bool:
     elif verb == "/memory":
         if arg.lower() == "clear":
             everything = len(parts) > 2 and parts[2].lower() == "all"
-            n = memory.clear_long_term(None if everything else str(state.workdir))
-            state.memory_context = ""
-            scope = "all projects" if everything else "this project"
-            ui.print_success(f"Long-term memory cleared ({n} entries, {scope}).")
+            try:
+                n = memory.clear_long_term(None if everything else str(state.workdir))
+            except (OSError, ValueError) as e:
+                ui.print_error(f"The long-term memory could not be cleared: {e}")
+            else:
+                state.memory_context = ""
+                scope = "all projects" if everything else "this project"
+                ui.print_success(f"Long-term memory cleared ({n} entries, {scope}).")
         elif state.memory_context:
             ui.print_panel(state.memory_context, "Memory for this project")
         else:
             ui.print_info("No memory for this project yet.")
 
     elif verb == "/history":
-        ui.print_history_table(memory.format_history_display(str(state.workdir), current=state.session["id"]))
+        try:
+            sessions = memory.format_history_display(str(state.workdir), current=state.session["id"])
+        except (OSError, ValueError) as e:
+            ui.print_error(f"The sessions on record cannot be read: {e}")
+        else:
+            ui.print_history_table(sessions)
 
     elif verb == "/file":
         if not rest:
@@ -861,27 +922,34 @@ def run_setup(state: AppState) -> None:
     # unless the saved profile is itself called "-" (a space then does it, as it always did).
     dash_is_none = saved != "-"
     ui.before_question()
-    profile = Prompt.ask(
-        # As text, not as markup: a name is shown as it is, whatever signs it holds.
-        Text(
-            f"AWS profile (Enter keeps {saved}, {'-' if dash_is_none else 'a space'} for none: "
-            "the default credential chain)" if saved
-            else "AWS profile (Enter for none: the default credential chain)"
-        ),
-        default=saved, show_default=False, console=ui.console,
-    ).strip()
-    if profile == "-" and dash_is_none:
-        profile = ""
-    region = Prompt.ask(
-        "AWS region", default=current.get("region") or DEFAULT_CONFIG["region"], console=ui.console,
-    ).strip()
-    model = Prompt.ask(
-        "Bedrock model or inference profile ID",
-        default=current.get("model_id") or DEFAULT_CONFIG["model_id"], console=ui.console,
-    ).strip()
-    state.set_option("profile", profile or None)
-    state.set_option("region", region or DEFAULT_CONFIG["region"])
-    state.set_option("model_id", model or DEFAULT_CONFIG["model_id"])
+    try:
+        profile = Prompt.ask(
+            # As text, not as markup: a name is shown as it is, whatever signs it holds.
+            Text(
+                f"AWS profile (Enter keeps {saved}, {'-' if dash_is_none else 'a space'} for none: "
+                "the default credential chain)" if saved
+                else "AWS profile (Enter for none: the default credential chain)"
+            ),
+            default=saved, show_default=False, console=ui.console,
+        ).strip()
+        if profile == "-" and dash_is_none:
+            profile = ""
+        region = Prompt.ask(
+            "AWS region", default=current.get("region") or DEFAULT_CONFIG["region"], console=ui.console,
+        ).strip()
+        model = Prompt.ask(
+            "Bedrock model or inference profile ID",
+            default=current.get("model_id") or DEFAULT_CONFIG["model_id"], console=ui.console,
+        ).strip()
+    except (KeyboardInterrupt, EOFError):
+        ui.console.print()  # the line of the question ends here
+        ui.print_info("Nothing changed.")
+        return
+    state.set_options({
+        "profile": profile or None,
+        "region": region or DEFAULT_CONFIG["region"],
+        "model_id": model or DEFAULT_CONFIG["model_id"],
+    })
     state.rebuild_client()
     report_credentials(state)
 
@@ -958,7 +1026,9 @@ def run_interactive(
     start (that server is given up) and the list of `--resume` (none is chosen)."""
     state: Optional[AppState] = None
     try:
-        permissions = Permissions(prompt=ui.ask_permission, store=PermissionStore(Path.cwd()))
+        permissions = Permissions(
+            prompt=ui.ask_permission, store=PermissionStore(Path.cwd()), on_not_saved=ui.print_rule_not_saved,
+        )
         state = AppState(saved_cfg, overrides, Path.cwd(), permissions, resume=resume and not pick, plan=plan)
         state.recording = True
         state.toolbox.on_todos = ui.print_todos
@@ -967,6 +1037,8 @@ def run_interactive(
         state.on_mcp_login = ui.print_mcp_login
 
         ui.print_banner()
+        for problem in damage_report(state.memory_enabled):
+            ui.print_warning(problem)
         for note in state.start_mcp():
             ui.print_warning(note)
         if state.mcp:
@@ -1038,7 +1110,9 @@ def run_interactive(
         elif not (state.said_here or state.left):
             # Nothing was said: the session leaves no record. The conversation on screen is on
             # disk as it is here, unless the save owed to it failed (said just above).
-            state.record_session()  # a record that /clear could not remove goes now: the last occasion
+            left = state._put_on_record()  # a record that /clear could not remove goes now: the last occasion
+            if left is not None:
+                ui.print_warning(f"What was said before /clear is still on record, and could not be removed: {left}")
             if state.agent.messages and not state.unsaved:
                 ui.print_rule()
                 ui.print_info(
@@ -1054,13 +1128,16 @@ def run_interactive(
                 warning = state.save_session(summarize=False) or "Summary skipped."
             if warning:
                 ui.print_warning(warning)
-            if state.unsaved:  # said just above: --continue would not find the conversation as it was left
-                ui.print_success("Session saved.")
-            else:
+            # What could not be saved was said just above: the record of the session, or the conversation,
+            # which --continue would then not find as it was left.
+            saved = "The conversation is saved." if state.unrecorded else "Session saved."
+            if not state.unsaved:
                 ui.print_success(
-                    "Session saved. Continue it later with: terminallm --continue "
+                    f"{saved} Continue it later with: terminallm --continue "
                     "(or --resume to choose among the conversations of this folder)"
                 )
+            elif not state.unrecorded:
+                ui.print_success(saved)
     return 0
 
 
@@ -1153,6 +1230,10 @@ def write_report(report: str) -> None:
     is written, or right after, does not add a second one (main)."""
     global _report_written
     _report_written = True
+    try:
+        report.encode(getattr(sys.stdout, "encoding", None) or "utf-8")  # there may be no stdout at all
+    except UnicodeEncodeError:
+        report = json.dumps(json.loads(report))  # JSON has a way to write what this output cannot: nothing is lost
     print(report, flush=True)
 
 
@@ -1175,6 +1256,8 @@ def run_print(
     if client is not None:
         state.client = state.agent.client = client
     state.sub_events = PrintEvents(prefix="[subagent] ", show_text=False)
+    for problem in damage_report(state.memory_enabled):
+        ui.print_warning(problem)
     for note in state.start_mcp():
         ui.print_warning(note)
     prompt, _, images = state.toolbox.expand_mentions(prompt)
@@ -1244,6 +1327,17 @@ def main(argv: Optional[list[str]] = None) -> int:
     _report_written = False
     args = None
     try:
+        for stream in (sys.stdout, sys.stderr):
+            # A character that the terminal, or the file the output goes to, cannot take is shown as "?": the
+            # command does not end for it. What Python sets by itself for stdout raises there: "strict", or
+            # "surrogateescape" (on Windows; elsewhere in a C or C.UTF-8 locale, or with PYTHONUTF8=1). Any other
+            # way is kept: "backslashreplace", which Python sets for stderr, or one that was chosen for stdout
+            # (PYTHONIOENCODING=utf-8:backslashreplace, for instance).
+            if getattr(stream, "errors", None) in ("strict", "surrogateescape") and hasattr(stream, "reconfigure"):
+                try:
+                    stream.reconfigure(errors="replace")
+                except (OSError, ValueError):
+                    pass  # closed, or read from, by the program that calls this function: left as it is
         args = parse_args(argv)
         return dispatch(args)
     except KeyboardInterrupt:
@@ -1312,8 +1406,7 @@ def dispatch(args: argparse.Namespace) -> int:
         return run_interactive(saved_cfg, overrides, args.resume, args.plan, args.pick)
     except hooks.HookConfigError as e:
         # A guard that cannot be read is never skipped: nothing runs until it is fixed.
-        ui.print_error(f"{e} Fix or remove the file, then start again.")
-        return 2
+        return refuse(args, f"{str(e).rstrip('.')}. Fix or remove it, then start again.")
 
 
 if __name__ == "__main__":

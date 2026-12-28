@@ -259,7 +259,7 @@ def build_system_prompt(
     ]
     if workdir is not None:
         env.insert(0, f"- Working directory: {workdir}")
-        if (Path(workdir) / ".git").exists():
+        if os.path.exists(Path(workdir) / ".git"):  # no, not an error, in a folder that is closed since the start
             env.append("- The working directory is a git repository")
     parts.append("Environment:\n" + "\n".join(env))
 

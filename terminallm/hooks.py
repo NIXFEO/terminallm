@@ -24,7 +24,7 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Optional
 
-from .config import config_dir
+from .config import config_dir, leads_nowhere
 
 EVENTS = ("before_tool", "after_tool")
 DEFAULT_TIMEOUT = 30
@@ -54,17 +54,19 @@ def hooks_file() -> Path:
 
 def load_hooks() -> list[Hook]:
     """Hooks from the user's settings folder. Raises HookConfigError when the
-    file is there but wrong."""
+    file is there but wrong, or when a link on the way to it leads nowhere."""
     path = hooks_file()
     try:
         raw = path.read_text(encoding="utf-8")
     except FileNotFoundError:
+        if nowhere := leads_nowhere(path):  # the user may have hooks there
+            raise HookConfigError(nowhere) from None
         return []
     except (OSError, UnicodeDecodeError) as e:
         raise HookConfigError(f"{path} cannot be read: {e}") from None
     try:
         data = json.loads(raw)
-    except json.JSONDecodeError as e:
+    except (ValueError, RecursionError) as e:
         raise HookConfigError(f"{path} is not valid JSON: {e}") from None
     if not isinstance(data, dict):
         raise HookConfigError(f"{path} must hold an object with {' and/or '.join(EVENTS)}.")

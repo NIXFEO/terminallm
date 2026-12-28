@@ -10,17 +10,16 @@ from __future__ import annotations
 
 import difflib
 import fnmatch
-import json
 import os
 import re
 import shlex
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterator, Optional
+from typing import BinaryIO, Callable, Iterator, Optional
 
 from . import web
-from .config import config_dir, ensure_dirs, write_json_atomic
+from .config import DamagedFile, config_dir, private_dir, read_json, write_json_atomic
 
 MAX_RESULT_CHARS = 30_000
 MAX_FILE_BYTES = 2_000_000
@@ -69,25 +68,30 @@ class PermissionStore:
         self.workdir = str(Path(workdir).resolve())
         self.path = config_dir() / "permissions.json"
 
-    def _read(self) -> dict:
-        try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {}
-        except (OSError, json.JSONDecodeError):
-            return {}
-
     def load(self) -> set[str]:
-        rules = self._read().get(self.workdir, [])
+        try:
+            return self._of_the_project(read_json(self.path, dict))
+        except (OSError, DamagedFile):
+            return set()  # nothing is allowed on the word of a file that cannot be used
+
+    def _of_the_project(self, held: dict) -> set[str]:
+        rules = held.get(self.workdir)
         return {r for r in rules if isinstance(r, str)} if isinstance(rules, list) else set()
 
-    def save(self, rules: set[str]) -> None:
-        data = self._read()
+    def save(self, rules: set[str], beside: bool = False) -> None:
+        """Put these rules in the place of the project's, or `beside` those the file
+        holds now, which may not be those that were loaded. Raises where the file
+        cannot be written, or cannot be read: it holds the rules of every other
+        project, which would be lost."""
+        held = read_json(self.path, dict)
+        if beside:
+            rules = rules | self._of_the_project(held)
         if rules:
-            data[self.workdir] = sorted(rules)
-        else:
-            data.pop(self.workdir, None)
-        ensure_dirs()
-        write_json_atomic(self.path, data)
+            held[self.workdir] = sorted(rules)
+        elif held.pop(self.workdir, None) is None:
+            return  # nothing was saved for this project
+        private_dir(config_dir())
+        write_json_atomic(self.path, held)
 
 
 class Permissions:
@@ -95,21 +99,30 @@ class Permissions:
 
     Rules answered "always" last for the session; rules answered "project"
     are also saved in `store` and apply to later sessions in that folder,
-    including non-interactive runs."""
+    including non-interactive runs. One that cannot be saved lasts for the
+    session, and `on_not_saved` is told why."""
 
     def __init__(
         self,
         prompt: Optional[Callable[[ApprovalRequest], str]] = None,
         mode: str = "ask",
         store: Optional[PermissionStore] = None,
+        on_not_saved: Optional[Callable[[Exception], None]] = None,
     ):
         self.prompt = prompt
         self.mode = mode
         self.store = store
-        self.saved: set[str] = store.load() if store else set()
-        self.always: set[str] = set(self.saved)
+        self.on_not_saved = on_not_saved
+        self.always: set[str] = store.load() if store else set()
         self.plan_mode = False
         self._denial = "Denied by the user."
+        self._to_remove = False  # clear() could not remove the saved rules: the next one that is saved replaces them
+
+    @property
+    def saved(self) -> set[str]:
+        """The rules of this session that the file holds now: another session, or the
+        user, may have taken some out of it."""
+        return self.always & self.store.load() if self.store else set()
 
     def approve(self, req: ApprovalRequest) -> bool:
         if self.plan_mode and req.kind in ("write", "edit"):
@@ -133,21 +146,66 @@ class Permissions:
         if answer in ("always", "project") and req.always_key:
             self.always.add(req.always_key)
             if answer == "project" and self.store is not None:
-                self.saved.add(req.always_key)
-                self.store.save(self.saved)
+                try:
+                    self.store.save({req.always_key}, beside=not self._to_remove)
+                except (OSError, ValueError) as e:  # the user said yes all the same
+                    if self.on_not_saved is not None:
+                        self.on_not_saved(e)
+                else:
+                    self._to_remove = False
             return True
         self._denial = "Denied by the user."
         return answer in ("yes", "always", "project")
 
     def clear(self) -> None:
-        """Forget every "always" rule, saved ones included."""
+        """Forget every "always" rule, saved ones included. Raises when those cannot be
+        removed from the file: this session has forgotten them all the same."""
         self.always.clear()
-        self.saved.clear()
         if self.store is not None:
-            self.store.save(self.saved)
+            self._to_remove = True
+            self.store.save(set())
+            self._to_remove = False
 
     def denial_message(self) -> str:
         return self._denial
+
+
+def _put(path: Path, data: bytes, held: Optional[bytes]) -> None:
+    """Write a file whole, or leave it as it was: `held` is what it holds, None for one
+    that is not there yet. Where it cannot be put back either, the error says so (after
+    Ctrl+C, nothing does). It is written over, and shortened last. Emptied first, as a
+    file opened to be written is, it would give up its room on the disk, which is full
+    when this fails, and might not have it back for what it held."""
+    # Outside the try: a file that this did not open is as it was, or someone else's, made since it was looked for.
+    f = open(path, "xb" if held is None else "r+b")
+    try:
+        _write_over(f, data)
+    except BaseException as e:  # Ctrl+C too
+        try:
+            if held is None:
+                path.unlink(missing_ok=True)
+            else:
+                _write_over(open(path, "r+b"), held)
+        except OSError as again:
+            if isinstance(e, OSError):
+                raise OSError(f"{e}. The file may be damaged: it could not be put back as it was ({again})") from None
+        raise
+
+
+def _write_over(f: BinaryIO, data: bytes) -> None:
+    with f:
+        f.write(data)
+        f.truncate()
+
+
+def _is_there(path: Path) -> bool:
+    """`path.exists()`, the same with every version of Python: from 3.14 on, that one says
+    no of what is in a folder closed to the account, which is an error here."""
+    try:
+        path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return True
 
 
 class FileChanges:
@@ -206,14 +264,14 @@ class FileChanges:
         for path, (before, after) in reversed(self._turns.pop().items()):
             name = path.relative_to(self.workdir).as_posix()
             try:
-                current = path.read_bytes() if path.is_file() else None
+                current = path.read_bytes() if _is_there(path) and path.is_file() else None
                 if current != after:
                     outcomes.append((name, "skipped"))
                 elif before is None:
                     path.unlink()
                     outcomes.append((name, "removed"))
                 else:
-                    path.write_bytes(before)
+                    _put(path, before, held=current)
                     outcomes.append((name, "restored"))
             except OSError as e:
                 outcomes.append((name, f"failed: {e}"))
@@ -477,7 +535,7 @@ class ToolBox:
         try:
             p.resolve().relative_to(self.workdir)
             return True
-        except (ValueError, OSError):
+        except (ValueError, OSError, RuntimeError):  # RuntimeError: a link that leads to itself
             return False
 
     def list_files(self, limit: int = 5_000) -> list[str]:
@@ -512,8 +570,8 @@ class ToolBox:
                         images.append({"image": {"format": image_format, "source": {"bytes": path.read_bytes()}}})
                         attached.append(candidate)
                         break
-                except (ToolError, OSError):
-                    continue
+                except (ToolError, OSError, ValueError, RuntimeError):
+                    continue  # refused, closed, too long, or what no file can be named; a link that leads to itself
                 content, is_error = self.dispatch("read_file", {"path": candidate})
                 if not is_error:
                     attached.append(candidate)
@@ -552,7 +610,7 @@ class ToolBox:
         return sorted(self.workdir / n for n in names)
 
     def _read_text(self, p: Path, raw: str) -> str:
-        if not p.exists():
+        if not _is_there(p):
             raise ToolError(f"file not found: {raw}")
         if not p.is_file():
             raise ToolError(f"not a file: {raw}")
@@ -567,7 +625,7 @@ class ToolBox:
         """Write a file as is (no line-ending translation) and remember it for /undo."""
         before = p.read_bytes() if existed else None
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(text, encoding="utf-8", newline="")
+        _put(p, text.encode("utf-8", "replace"), held=before)
         self.changes.record(p, before, p.read_bytes())
 
     # ── Tools ────────────────────────────────────────────────────────────────
@@ -610,7 +668,7 @@ class ToolBox:
 
     def write_file(self, path: str, content: str) -> str:
         p = self.safe_path(path)
-        exists = p.exists()
+        exists = _is_there(p)
         if exists and not p.is_file():
             raise ToolError(f"not a file: {path}")
         if exists:
@@ -633,7 +691,7 @@ class ToolBox:
 
     def list_dir(self, path: str = ".", recursive: bool = False) -> str:
         p = self.safe_path(path)
-        if not p.is_dir():
+        if not (_is_there(p) and p.is_dir()):
             raise ToolError(f"not a directory: {path}")
         entries: list[str] = []
         truncated = False
@@ -645,7 +703,7 @@ class ToolBox:
                 entries.append(str(f.relative_to(p)))
         else:
             for item in sorted(p.iterdir()):
-                if item.is_dir():
+                if os.path.isdir(item):  # no, not an error, for a link to what is in a closed folder
                     entries.append(f"{item.name}/")
                 else:
                     try:
@@ -653,13 +711,14 @@ class ToolBox:
                     except OSError:
                         entries.append(item.name)
         if not entries:
+            os.scandir(p).close()  # an error where the folder is closed: a recursive list passes over it
             return f"Empty directory: {path}"
         note = f"\n... (truncated at {MAX_LIST_ENTRIES} entries)" if truncated else ""
         return f"# {path} ({len(entries)} entries)\n" + "\n".join(entries) + note
 
     def search_files(self, pattern: str, path: str = ".", file_pattern: str = "*") -> str:
         base = self.safe_path(path)
-        if not base.is_dir():
+        if not (_is_there(base) and base.is_dir()):
             raise ToolError(f"directory not found: {path}")
         try:
             regex = re.compile(pattern, re.IGNORECASE)
@@ -691,6 +750,8 @@ class ToolBox:
             if truncated:
                 break
 
+        if not checked:
+            os.scandir(base).close()  # an error where the folder is closed, as in list_dir
         if not results:
             return f"No match for '{pattern}' in {path} ({checked} files searched)."
         note = f"\n... (truncated at {MAX_SEARCH_MATCHES} matches; narrow the search)" if truncated else ""

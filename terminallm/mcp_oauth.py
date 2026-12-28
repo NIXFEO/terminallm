@@ -50,7 +50,7 @@ def _read() -> dict:
     try:
         data = json.loads(tokens_file().read_text(encoding="utf-8"))
         return data if isinstance(data, dict) else {}
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+    except (OSError, ValueError, RecursionError):  # none, closed, not JSON, not even text
         return {}
 
 
