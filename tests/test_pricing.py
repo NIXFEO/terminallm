@@ -34,6 +34,9 @@ def test_cached_tokens_without_their_own_price_count_as_input():
     ({"m": {"input": "3", "output": 1}}, '"input" must be a number'),
     ({"m": {"input": -1, "output": 1}}, '"input" must be a number'),
     ({"m": {"input": True, "output": 1}}, '"input" must be a number'),
+    ({"m": {"input": 10 ** 400, "output": 1}}, '"input" must be a number'),  # more than a float can hold
+    ({"m": {"input": float("nan"), "output": 1}}, '"input" must be a number'),
+    ({"m": {"input": 1, "output": 1e100}}, '"output" must be a number'),  # far above it, a cost is infinite: not JSON
     ({"m": {"input": 1, "output": 1, "cache": 1}}, "unknown key cache"),
 ])
 def test_a_wrong_entry_is_reported_and_never_used(raw, problem):
@@ -129,5 +132,7 @@ def test_a_wrong_price_is_named_by_usage_and_by_doctor(make_client, tmp_path, ca
 
     config_dir().mkdir(parents=True, exist_ok=True)
     (config_dir() / "config.json").write_text(json.dumps({"prices": {"test.model": {"input": 3}}}))
+    (config_dir() / "permissions.json").write_text("[]")  # what else is wrong is said beside it
     check = doctor._settings()
     assert check.status == doctor.WARN and '"output" is missing' in check.advice
+    assert "permissions.json does not hold an object" in check.advice

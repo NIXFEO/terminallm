@@ -43,6 +43,7 @@ In `terminallm/tools.py`: add a spec to `TOOL_SPECS`, a method on `ToolBox`, and
 
 - resolve every path with `ToolBox.safe_path`;
 - anything that changes files or runs code must go through `Permissions.approve`;
+- write a file of the project with `ToolBox._write`: whole, or left as it was, and remembered for `/undo`;
 - raise `ToolError` for failures the model should see.
 
 ## Conventions

@@ -41,7 +41,8 @@ def parse_prices(raw: Any) -> tuple[dict[str, dict[str, float]], list[str]]:
         missing = [k for k in REQUIRED if k not in entry]
         bad = [
             k for k, v in entry.items()
-            if k not in unknown and (isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0)
+            # Under 1e100: what is no finite number, or more than a float can hold, makes no cost.
+            if k not in unknown and (isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= v < 1e100)
         ]
         if unknown:
             problems.append(f'prices for "{model}": unknown key {", ".join(unknown)}')

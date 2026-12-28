@@ -24,6 +24,9 @@ os.environ["AWS_CONFIG_FILE"] = os.path.join(RUN_HOME, ".aws", "config")
 os.environ["AWS_SHARED_CREDENTIALS_FILE"] = os.path.join(RUN_HOME, ".aws", "credentials")
 for _variable in ("AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_BEARER_TOKEN_BEDROCK"):
     os.environ.pop(_variable, None)
+# These two make Rich write colours where there is no terminal, in the middle of what the tests look for.
+for _variable in ("FORCE_COLOR", "TTY_COMPATIBLE"):
+    os.environ.pop(_variable, None)
 
 from terminallm import ui, update  # noqa: E402
 from terminallm.bedrock import BedrockClient  # noqa: E402

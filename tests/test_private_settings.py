@@ -16,6 +16,7 @@ SAID = [{"role": "user", "content": [{"text": "the parser"}]}, {"role": "assista
 # What TerminaLLM itself writes in the folder, and what the user writes there.
 ITS_FILES = ("config.json", "permissions.json", "memory/sessions.json", "memory/long_term.json", "mcp-tokens.json",
              "input_history", "logs/mcp-mine.log")
+ITS_LISTS = ("memory/sessions.json", "memory/long_term.json")
 ITS_FOLDERS = ("memory", "memory/resume", "logs")
 A_PROJECT = "memory/resume/0123456789abcdef"  # the conversations kept for one working directory
 THE_USERS = ("mcp.json", "hooks.json", "TERMINALLM.md", "skills/mine/SKILL.md", "skills/mine/run.sh", "commands/fix.md")
@@ -39,7 +40,7 @@ def an_older_settings_folder(home: Path) -> Path:
     for folder in (A_PROJECT, "logs", "skills/mine", "commands"):
         (home / folder).mkdir(parents=True)
     for name in (*ITS_FILES, *THE_USERS, f"{A_PROJECT}/aaaaaaaa.json"):
-        (home / name).write_text("{}", encoding="utf-8")
+        (home / name).write_text("[]" if name in ITS_LISTS else "{}", encoding="utf-8")
     (home / "skills/mine/run.sh").chmod(0o755)
     (home / A_PROJECT).chmod(0o700)
     for private_already in ("mcp-tokens.json", f"{A_PROJECT}/aaaaaaaa.json"):
@@ -593,13 +594,13 @@ def test_what_cannot_be_read_there_stops_the_command_and_is_not_written_over(
     nothing_may_run, monkeypatch, capsys, closed,
 ):
     """The folder of another account that this one may enter and write in: what the first one keeps there is
-    closed to it. Taken for empty, it would be replaced by what this command saves. One such file is enough: the
-    others may not be there yet. The same in a folder of one's own, where the refused command closes nothing."""
+    closed to it, and nothing is saved in its place. One such file is enough: the others may not be there yet.
+    The same in a folder of one's own, where the refused command closes nothing."""
     home = an_older_settings_folder(config_dir())
     for name in ITS_FILES[:4]:
         if name != closed:
             (home / name).unlink()
-    there = [home / name for name in ITS_FILES if (home / name).exists()]
+    there = {home / name: (home / name).read_bytes() for name in ITS_FILES if (home / name).exists()}
     (home / closed).chmod(0)
     try:
         assert config.closed_to_us() and cli.main([]) == cli.main(["-p", "hello", "--json"]) == 2  # in one's own
@@ -608,7 +609,7 @@ def test_what_cannot_be_read_there_stops_the_command_and_is_not_written_over(
     finally:
         (home / closed).chmod(0o755)
     assert capsys.readouterr().out.count("Your account cannot read what is kept") == 3
-    assert [path.read_text(encoding="utf-8") for path in there] == ["{}"] * len(there)
+    assert {path: path.read_bytes() for path in there} == there
     assert modes(home / "input_history") == "0o644" and not config.closed_to_us()
     if closed != "memory":  # another account's file is at 0600: only the system can say that this one may not read it
         (home / closed).chmod(0o600)

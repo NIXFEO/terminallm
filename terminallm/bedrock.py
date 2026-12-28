@@ -127,6 +127,30 @@ def visible_text(text: str, streaming: bool = False) -> str:
     return rest.lstrip() if found else text
 
 
+_NO_CHARACTER = re.compile("[\ud800-\udfff]")
+
+
+def plain_text(text: str) -> str:
+    """The text with "\ufffd" for each byte that is no character: one typed in a terminal
+    that does not write UTF-8, or in the name of a file (Linux). Python keeps such a
+    byte as half a character, which no file and no request can hold. Two halves that
+    make one are put together: the console of Windows can give an emoji as two."""
+    if not _NO_CHARACTER.search(text):
+        return text
+    return text.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+
+
+def _sendable(value):
+    """The same for all the text of a request, which Bedrock refuses whole for one such byte."""
+    if isinstance(value, str):
+        return plain_text(value)
+    if isinstance(value, dict):
+        return {_sendable(key): _sendable(held) for key, held in value.items()}
+    if isinstance(value, list):
+        return [_sendable(held) for held in value]
+    return value
+
+
 def clean_content(content: list[dict]) -> list[dict]:
     """Drop empty text blocks: Bedrock rejects them when sent back."""
     return [b for b in content if not ("text" in b and not str(b["text"]).strip())]
@@ -201,7 +225,7 @@ class BedrockClient:
         if tool_specs:
             after_tools = cache_point if self.prompt_caching and self.cache_tools else []
             req["toolConfig"] = {"tools": list(tool_specs) + after_tools}
-        return req
+        return _sendable(req)
 
     def _call(
         self,

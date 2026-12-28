@@ -1,5 +1,5 @@
 """Configuration: a small JSON file under ~/.terminallm, and that folder itself:
-who may read what is kept in it, and how its files are written.
+who may read what is kept in it, and how its files are read and written.
 
 AWS credentials are never read, written or stored here. TerminaLLM relies on
 the standard AWS credential chain (environment, SSO, profiles, roles).
@@ -149,11 +149,15 @@ def _owner_only_dir(path) -> None:
         pass
 
 
-def _saved_whole() -> list[Path]:
+def _saved_whole() -> dict[Path, type]:
     """The files that hold the settings, the approvals, the sessions and their
-    summaries: a save reads the file and puts it back whole, changed."""
+    summaries, each with the kind of thing it holds: a save reads the file
+    (`read_json`) and puts it back whole, changed."""
     home, memory = config_dir(), memory_dir()
-    return [config_file(), home / "permissions.json", memory / "sessions.json", memory / "long_term.json"]
+    return {
+        config_file(): dict, home / "permissions.json": dict,
+        memory / "sessions.json": list, memory / "long_term.json": list,
+    }
 
 
 def kept_files() -> list[Path]:
@@ -217,8 +221,8 @@ def closed_to_us() -> bool:
     """Whether the account that runs the command cannot read what is kept in the
     settings folder: it may not enter the folder, or the one a linked file leads
     to; or a file that a save puts back whole is closed to it, as in a folder
-    that two accounts share. No command is run then: taken for empty, such a file
-    would be replaced at the next save, and what it holds would be lost.
+    that two accounts share. No command is run then: it would go without the
+    settings, the approvals or the sessions kept there, and could save none.
     The tokens and the input history are not looked at: under `sudo` they are
     made for root only, and that must not stop the user."""
     for path in _saved_whole():
@@ -233,23 +237,109 @@ def closed_to_us() -> bool:
     return False
 
 
-def load_config() -> dict:
-    cfg = dict(DEFAULT_CONFIG)
-    path = config_file()
-    if path.exists():
+class DamagedFile(ValueError):
+    """What a save puts in a file cannot be had from it: it holds something else, or a
+    link does not lead to it. The message names the file, or the link."""
+
+
+def leads_nowhere(path: Path) -> str:
+    """For a file that is not found: what to say when a link, its own or that of a folder
+    above it, leads to a place that is not there (a disk that is not mounted, for
+    instance). The file may well exist, then. Empty when there is no such link."""
+    for place in (path, *path.parents):
+        # Not `islink`, which says no of a junction, the link to a folder that Windows lets any account make.
+        if os.path.lexists(place) and not os.path.exists(place):
+            what = "file" if place == path else "folder"
+            return f"{place} leads to a {what} that is not there: {os.path.realpath(place)} (is its disk mounted?)"
+    return ""
+
+
+def read_json(path: Path, kind: type):
+    """What one of the files of `_saved_whole` holds: a `kind`, dict or list, empty
+    when there is no file or nothing in it (a machine that stopped can leave one so).
+    In every other case this raises, OSError when the file cannot be read and
+    DamagedFile when it holds something else, and a save that meets either
+    stops there. Taken for empty, the file would be written over and what it
+    holds lost: the sessions of every other project, or settings typed by hand
+    with one comma too many."""
+    try:
+        text = path.read_text(encoding="utf-8-sig")  # with or without the mark some editors begin a file with
+        data = json.loads(text) if text.strip("\0 \t\r\n") else kind()
+    except FileNotFoundError:
+        if nowhere := leads_nowhere(path):  # taken for no file, a save would put one in the place of the link
+            raise DamagedFile(nowhere) from None
+        return kind()
+    except (ValueError, RecursionError) as e:  # not JSON, or not even text
+        raise DamagedFile(f"{path} is not valid JSON: {e}") from None
+    if not isinstance(data, kind):
+        raise DamagedFile(f"{path} does not hold {'an object' if kind is dict else 'a list'}, as it should")
+    return data
+
+
+def damage_report(memory_enabled: bool = True) -> list[str]:
+    """What is wrong in the files of `_saved_whole`, a line each, for the start of
+    a session: a file that cannot be used, which is left as it is until its
+    owner sees to it, and a setting that is not what it should be, which is not
+    used. With memory disabled, those of the memory are not looked at here: the
+    commands that still read them (`/history`, `/memory clear`) say it themselves."""
+    found = []
+    for path, kind in _saved_whole().items():
+        if path.parent == memory_dir() and not memory_enabled:
+            continue
         try:
-            stored = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(stored, dict):
-                cfg.update({k: v for k, v in stored.items() if k in DEFAULT_CONFIG})
-        except (ValueError, OSError, RecursionError):
-            pass  # not JSON, or not even text: fall back to defaults
+            held = read_json(path, kind)
+        except (OSError, DamagedFile) as e:
+            found.append(f"{e}. What it holds is not used, and nothing is saved in it until you fix or remove it.")
+            continue
+        if path == config_file():
+            for key in held:
+                if key in DEFAULT_CONFIG and not _usable(key, held[key]):
+                    default = DEFAULT_CONFIG[key]
+                    found.append(
+                        f'"{key}" in {path} must be {"a number" if isinstance(default, int) else "a text in quotes"}: '
+                        f'it is not used (the default is {"none" if default is None else default}).'
+                    )
+    return list(dict.fromkeys(found))  # of two files behind the same link, the link is one thing to say
+
+
+def _usable(key: str, value) -> bool:
+    """Whether a setting can be what the code that reads it takes it for: a number,
+    or a text, where its default is one. Nothing at all (`null`) is left to that
+    code: the default most often, never for `compact_threshold`."""
+    default = DEFAULT_CONFIG[key]
+    if isinstance(default, (bool, dict)):
+        return True  # anything is true or false, and the prices have a check of their own
+    if not isinstance(default, int):
+        return value is None or isinstance(value, str)
+    if value is True:
+        return False  # int() would make 1 of it
+    try:
+        int(value or 0)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return True
+
+
+def load_config() -> dict:
+    """The settings: the file's, or the default where the file has none that can be
+    used (`damage_report` says so)."""
+    cfg = dict(DEFAULT_CONFIG)
+    try:
+        stored = read_json(config_file(), dict)
+    except (OSError, DamagedFile):
+        return cfg
+    cfg.update({k: v for k, v in stored.items() if k in DEFAULT_CONFIG and _usable(k, v)})
     return cfg
 
 
-def save_config(cfg: dict) -> None:
-    ensure_dirs()
-    data = {k: cfg.get(k, default) for k, default in DEFAULT_CONFIG.items()}
-    write_json_atomic(config_file(), data)
+def save_config(changed: dict) -> None:
+    """Put these settings in the file, and leave what else it holds as it is there now,
+    which may not be what was loaded: the user corrects the file while a session is open.
+    A value that cannot be used, or a name that is no setting, stays there too, for its
+    owner to see. A setting that the file does not name is added with its default."""
+    held = read_json(config_file(), dict)  # raises where what the file holds would be lost
+    private_dir(config_dir())
+    write_json_atomic(config_file(), {**DEFAULT_CONFIG, **held, **changed})
 
 
 STALE_AFTER = 600  # seconds: no write takes that long, so a temporary file that old was left by one that was cut short
@@ -283,18 +373,27 @@ def write_json_atomic(path: Path, data) -> None:
     place: a reader never finds half a file, and two sessions that write at the
     same moment do not write into each other's. The file is made for its owner
     only (see `ours`): what is put in place is a new file each time, so the modes
-    of the one it replaces do not last."""
+    of the one it replaces do not last. The error of a write that fails names
+    the file, not the one made beside it."""
     _remove_stale_temporaries(path)
     tmp = path.with_name(f"{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
-    text = json.dumps(data, indent=2, ensure_ascii=False)
+    try:
+        text = json.dumps(data, indent=2, ensure_ascii=False)
+        text.encode("utf-8")
+    except UnicodeEncodeError:  # a byte that is no character, typed or in the name of a folder
+        text = json.dumps(data, indent=2)  # escaped, it can be written, and is read back as it was
+    except RecursionError:  # Python 3.12 can read more levels than it writes
+        raise DamagedFile(f"{path} holds something that is nested too deep to be written again") from None
     try:
         # O_EXCL: the name is new, and a file or a link found under it is nobody's to write into.
         with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, file_mode()), "w", encoding="utf-8") as f:
             f.write(text)
         os.replace(tmp, path)
-    except BaseException:
+    except BaseException as e:
         try:
             tmp.unlink(missing_ok=True)  # no half-written file is left beside it
         except OSError:
             pass
+        if isinstance(e, OSError) and e.errno is not None:
+            raise OSError(e.errno, e.strerror, str(path)) from None
         raise
