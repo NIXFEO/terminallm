@@ -7,6 +7,8 @@ The default model is `us.amazon.ergo-1.0`. Any Bedrock model that supports the C
 ![Python](https://img.shields.io/badge/python-3.11+-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
+**Website and documentation:** [terminallm.com](https://terminallm.com) · [Docs](https://terminallm.com/docs/) · [Troubleshooting](https://terminallm.com/docs/troubleshooting)
+
 > Status: alpha. Interfaces and file formats may still change.
 
 A one-page overview of everything it does, and how far each part has been checked, is in [docs/FEATURES.md](docs/FEATURES.md).
