@@ -14,7 +14,7 @@ TerminaLLM is a command-line agent for Amazon Bedrock. A developer starts `termi
 | Licence | MIT, copyright Nixfeo. |
 | Language and requirements | Python 3.11 or later. |
 | Installation | From PyPI since version 0.13.0. The way to show first is `uv tool install terminallm`: it works on a machine without a recent Python (a Mac out of the box has Python 3.9, too old). `pipx install terminallm` and `pip install terminallm` need Python 3.11 or later already there. |
-| Source code | Public on GitHub: `nixfeo-root/terminallm`. |
+| Source code | Public on GitHub: `NIXFEO/terminallm`. |
 | Platforms | Developed and used on macOS. The automated tests also pass on Linux and Windows. Interactive use on Windows has not been tried by hand. |
 | Models | Built on Bedrock's Converse API, so it is not tied to one model. Default: `us.amazon.ergo-1.0`. A small agent task (read a file, write a file, run a command) has been run for real on 13 models from 9 providers; see the table of checked models below. File and shell work needs a model that supports tool use. |
 | AWS access | Uses the standard AWS credential chain (SSO, profiles, environment variables, roles, Bedrock API key). TerminaLLM never asks for, reads or stores AWS keys. A profile made with `aws login` needs a recent AWS library and one more component of it: when the component is missing, TerminaLLM names it and gives the command that adds it. |
