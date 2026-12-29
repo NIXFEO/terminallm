@@ -5,7 +5,7 @@ Thanks for your interest.
 ## Development setup
 
 ```bash
-git clone https://github.com/nixfeo-root/terminallm
+git clone https://github.com/NIXFEO/terminallm
 cd terminallm
 python3.11 -m venv .venv
 source .venv/bin/activate
