@@ -12,12 +12,14 @@ from __future__ import annotations
 
 import copy
 import json
+import time
 from dataclasses import dataclass, field
+from itertools import count
 from typing import Callable, Optional
 
 from botocore.exceptions import BotoCoreError, ClientError
 
-from .bedrock import BedrockClient, describe_error, visible_text
+from .bedrock import BedrockClient, BrokenAnswer, ModelResponse, describe_error, passing, visible_text
 
 EMPTY_RESPONSE = "(empty response)"
 INTERRUPTED = "Interrupted by the user before this tool ran."
@@ -51,6 +53,11 @@ COMPACT_PROMPT = (
 SUMMARY_MAX_TOKENS = (6_000, 16_000)
 SUMMARY_MAX_TOKENS_SMALL = 2_500  # for models whose own output limit is below the first value
 
+# Seconds waited before each new try, when an answer broke off, or when Bedrock can no longer be
+# reached or does not answer now. With the tries the AWS library makes each time, what is over
+# within a minute or so does not stop the work.
+RETRY_WAITS = (2, 10, 30)
+
 Dispatch = Callable[[str, dict], "tuple[str, bool]"]
 
 
@@ -68,6 +75,11 @@ class AgentEvents:
     def on_tool_result(self, name: str, result: str, is_error: bool) -> None: ...
     def on_compact(self, tokens_before: int, done: bool, reason: str = "") -> None: ...
 
+    def on_try_again(self, reason: str, wait: float, tried: int, tries: int) -> None:
+        """An answer broke off, or Bedrock gave none for now: the same request is sent again in
+        `wait` seconds. Called before on_stream_end: what came of that answer is not part of
+        the conversation."""
+
 
 @dataclass
 class TurnResult:
@@ -76,6 +88,11 @@ class TurnResult:
     usage: dict = field(default_factory=lambda: {"inputTokens": 0, "outputTokens": 0})
     model_calls: int = 0
     hit_turn_limit: bool = False
+    # What happened on the way, for the log of the turns.
+    tries_again: int = 0
+    again_after: str = ""  # the kind of error the last of these tries came after
+    went_on: int = 0  # times the user let it go on at the limit of model calls
+    compactions: int = 0
 
 
 class Agent:
@@ -100,6 +117,11 @@ class Agent:
         # model calls of the same turn; 0 = never.
         self.compact_threshold = 0
         self._compact_failed = False  # a compaction failed during the current turn
+        # Asked when a message has used up its model calls and the work is not finished: True
+        # gives it as many again. Without it, the turn stops there.
+        self.may_go_on: Optional[Callable[[TurnResult], bool]] = None
+        self.turn = TurnResult()  # the turn in progress, or the last one, whether or not it failed
+        self.within_a_turn = False  # a sub-agent: its first request is in the middle of the work already
 
     def clear(self) -> None:
         self.messages.clear()
@@ -132,7 +154,7 @@ class Agent:
             try:
                 resp = self.client.converse(request, system=COMPACT_SYSTEM, max_tokens=limit)
             except ClientError as e:
-                message = e.response.get("Error", {}).get("Message", "").lower()
+                message = (e.response.get("Error", {}).get("Message") or "").lower()
                 if attempt or not ("max" in message and "token" in message):
                     raise
                 # The model's own output limit is lower than what was asked.
@@ -176,6 +198,7 @@ class Agent:
         except Exception as e:  # noqa: BLE001 - the turn goes on with the full conversation
             reason = str(e)
         self._compact_failed = not done
+        result.compactions += done
         events.on_compact(before, done, reason)
         return done
 
@@ -194,7 +217,7 @@ class Agent:
         tools_on = bool(use_tools and self.tool_specs and self.dispatch)
         restore = self._append_user(user_text, attachments or [])
         self._compact_failed = False
-        result = TurnResult()
+        result = self.turn = TurnResult()
         try:
             self._loop(system, events, tools_on, result)
         except BaseException:
@@ -228,26 +251,22 @@ class Agent:
         texts: list[str] = []
 
         compacted_at = -2
-        for step in range(self.max_turns):
+        allowed = self.max_turns
+        for step in count():
+            if step == allowed:
+                if not (self.may_go_on and self.may_go_on(result)):
+                    break
+                result.went_on += 1
+                allowed += self.max_turns
             # Not twice in a row: if a summary alone is over the threshold, compacting again cannot help.
             if step and step - compacted_at > 1 and self._compact_if_large(events, result):
                 compacted_at = step
-            events.on_stream_start()
-            try:
-                if self.streaming:
-                    resp = self.client.converse_stream(
-                        self.messages, system, specs, on_text=events.on_text
-                    )
-                else:
-                    resp = self.client.converse(self.messages, system, specs)
-                    if resp.text:
-                        events.on_text(resp.text)
-            finally:
-                events.on_stream_end()
+            resp = self._ask(system, specs, events, result)
 
             result.model_calls += 1
             result.stop_reason = resp.stop_reason
-            self.context_tokens = sum(int(resp.usage.get(k, 0) or 0) for k in USAGE_KEYS)
+            if resp.usage:  # missing when the connection was cut right behind the answer: the size known before stays
+                self.context_tokens = sum(int(resp.usage.get(k, 0) or 0) for k in USAGE_KEYS)
             self._count(resp.usage, result.usage)
 
             content = list(resp.content)
@@ -271,6 +290,41 @@ class Agent:
             self._run_tools(tool_uses, events)
 
         result.hit_turn_limit = True
+
+    def _ask(
+        self, system: str, specs: Optional[list[dict]], events: AgentEvents, result: TurnResult,
+    ) -> ModelResponse:
+        """One answer of the model. When it breaks off, the same request is sent again: nothing
+        of a broken answer is kept, so the conversation is what it was. The same goes when
+        Bedrock can no longer be reached or does not answer now, in the middle of the work. At
+        the first request of a message, the user has just typed it and is told at once: the
+        settings may be what is wrong. After the last try, the error is raised.
+        When nothing came any more, it is asked again once only: that wait was long already, and
+        a model that needs longer would need it each time."""
+        tries, silences = len(RETRY_WAITS), 0
+        for tried in count(1):
+            events.on_stream_start()
+            try:
+                if self.streaming:
+                    return self.client.converse_stream(self.messages, system, specs, on_text=events.on_text)
+                resp = self.client.converse(self.messages, system, specs)
+                if resp.text:
+                    events.on_text(resp.text)
+                return resp
+            except (BotoCoreError, ClientError) as e:
+                broke_off = isinstance(e, BrokenAnswer)
+                silences += broke_off and e.silent
+                at_work = broke_off or tried > 1 or result.model_calls > 0 or self.within_a_turn
+                why = passing(e) if at_work and tried <= tries and silences < 2 else None
+                if why is None:
+                    raise
+                reason, result.again_after = why
+                result.tries_again += 1
+                wait = RETRY_WAITS[tried - 1]
+                events.on_try_again(reason, wait, tried, tries)
+            finally:
+                events.on_stream_end()
+            time.sleep(wait)
 
     def _run_tools(self, tool_uses: list[dict], events: AgentEvents) -> None:
         results: list[dict] = []
