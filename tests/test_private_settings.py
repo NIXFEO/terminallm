@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 from rich.console import Console
 
-from terminallm import cli, config, mcp_client, mcp_oauth, memory, skills, ui
+from terminallm import cli, config, mcp_client, mcp_oauth, memory, skills, turnlog, ui
 from terminallm.config import DEFAULT_CONFIG, config_dir
 from terminallm.tools import Permissions, PermissionStore, ToolBox
 
@@ -15,7 +15,7 @@ posix_only = pytest.mark.skipif(os.name != "posix", reason="Windows has no owner
 SAID = [{"role": "user", "content": [{"text": "the parser"}]}, {"role": "assistant", "content": [{"text": "Done."}]}]
 # What TerminaLLM itself writes in the folder, and what the user writes there.
 ITS_FILES = ("config.json", "permissions.json", "memory/sessions.json", "memory/long_term.json", "mcp-tokens.json",
-             "input_history", "logs/mcp-mine.log")
+             "input_history", "logs/mcp-mine.log", "logs/turns.log")
 ITS_LISTS = ("memory/sessions.json", "memory/long_term.json")
 ITS_FOLDERS = ("memory", "memory/resume", "logs")
 A_PROJECT = "memory/resume/0123456789abcdef"  # the conversations kept for one working directory
@@ -92,6 +92,7 @@ def test_the_folder_is_made_for_its_owner_only_by_whatever_writes_in_it_first(tm
         "a session": lambda: memory.close_session(memory.new_session(str(project)), SAID, "a summary"),
         "a kept conversation": lambda: memory.save_conversation(str(project), "aaaaaaaa", SAID),
         "a log": lambda: mcp_client.open_log("mine").close(),
+        "the log of the turns": lambda: turnlog.write("end_turn"),
         "the input line": lambda: ui.get_prompt_session(),
     }
     for first, write in writers.items():
@@ -229,7 +230,7 @@ def test_in_the_default_folder_what_terminallm_keeps_is_made_its_owners_only(tmp
         config.keep_private()
     assert modes(home) == "0o700"
     assert [modes(home / folder) for folder in ITS_FOLDERS] == ["0o700"] * 3
-    assert [modes(home / name) for name in ITS_FILES] == ["0o600"] * 7
+    assert [modes(home / name) for name in ITS_FILES] == ["0o600"] * 8
     assert as_the_user_left_them(home)  # behind the folder now, and theirs to set
 
 
@@ -240,12 +241,12 @@ def test_in_a_folder_named_by_the_user_the_files_are_made_so_and_the_folders_kee
     home = an_older_settings_folder(config_dir())
     config.keep_private()
     assert modes(home) == "0o755" and [modes(home / folder) for folder in ITS_FOLDERS] == ["0o755"] * 3
-    assert [modes(home / name) for name in ITS_FILES] == ["0o600"] * 7
+    assert [modes(home / name) for name in ITS_FILES] == ["0o600"] * 8
     assert as_the_user_left_them(home)
     for name in ITS_FILES:
         (home / name).chmod(0o666)  # opened up since, by another program: each is closed again, the tokens too
     config.keep_private()
-    assert [modes(home / name) for name in ITS_FILES] == ["0o600"] * 7
+    assert [modes(home / name) for name in ITS_FILES] == ["0o600"] * 8
 
 
 @posix_only
@@ -466,12 +467,13 @@ def test_what_sudo_leaves_in_the_folder_of_the_user_is_not_closed_to_them(tmp_pa
         memory.close_session(session, SAID, "a summary")
         memory.add_long_term_entry("a summary", str(tmp_path.resolve()), None)
         mcp_client.open_log("mine").close()
+        turnlog.write("end_turn")
         memory.save_conversation(str(tmp_path.resolve()), "aaaaaaaa", SAID)
         if folder is NONE_YET:
             ui.get_prompt_session().history.append_string("typed as root")
     kept = memory._conversation_file(str(tmp_path.resolve()), "aaaaaaaa")
     assert [modes(config_dir()), *(modes(config_dir() / each) for each in ITS_FOLDERS)] == ["0o755"] * 4
-    assert [modes(config_dir() / name) for name in (*ITS_FILES[:4], "logs/mcp-mine.log")] == ["0o644"] * 5
+    assert [modes(config_dir() / name) for name in (*ITS_FILES[:4], *ITS_FILES[-2:])] == ["0o644"] * 6
     assert modes(kept.parent) == "0o700" and modes(kept) == "0o600"  # as they have always been made
     if folder is NONE_YET:
         assert modes(config_dir() / "input_history") == "0o600"  # as since 0.19.1, whoever types

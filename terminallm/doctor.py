@@ -11,8 +11,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
 
-from botocore.exceptions import BotoCoreError, ClientError
-
 from . import hooks
 from .bedrock import BedrockClient, describe_error
 from .config import DamagedFile, config_file, damage_report, read_json
@@ -73,8 +71,9 @@ def run(cfg: dict, workdir: Path, client: BedrockClient) -> Iterator[Check]:
         else:
             yield Check(
                 WARN, "Streaming", "answers arrive, but not as a stream",
-                f"{streaming.advice}\nStreaming needs bedrock:InvokeModelWithResponseStream. "
-                "Without it, set \"streaming\": false in the settings file.",
+                f"{streaming.advice}\nStreaming needs bedrock:InvokeModelWithResponseStream, and a connection "
+                "that does not cut the answer (a proxy or a VPN can). Without them, set \"streaming\": false "
+                "in the settings file.",
             )
 
         reply: list = []
@@ -103,7 +102,7 @@ def run(cfg: dict, workdir: Path, client: BedrockClient) -> Iterator[Check]:
 
     try:
         count = len(client.list_models())
-    except (ClientError, BotoCoreError):
+    except Exception:  # noqa: BLE001 - an error of a check is what it found, whatever it is
         # Many identities may invoke a model without being allowed to list them: not a problem.
         yield Check(SKIP, "Model list", "not open to your identity; optional, only /models needs it")
     else:
@@ -114,7 +113,7 @@ def _timed(call, model: str, region: str, profile: str = "") -> Check:
     start = time.monotonic()
     try:
         call()
-    except (ClientError, BotoCoreError) as e:
+    except Exception as e:  # noqa: BLE001 - as for the list of models
         return Check(FAIL, "", "", describe_error(e, model, region, profile))
     return Check(OK, "", f"{time.monotonic() - start:.1f} s")
 

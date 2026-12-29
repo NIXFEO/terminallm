@@ -399,6 +399,10 @@ def compact_note(tokens_before: int, done: bool, reason: str = "") -> str:
     return f"{note} {reason}" if reason else note
 
 
+def try_again_note(reason: str, wait: float, tried: int, tries: int) -> str:
+    return f"{reason}. Asking again in {wait:g} s ({tried} of {tries})."
+
+
 class TerminalEvents(AgentEvents):
     """Agent events rendered in the terminal."""
 
@@ -422,6 +426,10 @@ class TerminalEvents(AgentEvents):
 
     def on_compact(self, tokens_before: int, done: bool, reason: str = "") -> None:
         (print_info if done else print_warning)(compact_note(tokens_before, done, reason))
+
+    def on_try_again(self, reason: str, wait: float, tried: int, tries: int) -> None:
+        self.renderer.stop()  # what came of the answer stays on screen, above the line that says it broke off
+        print_warning(try_again_note(reason, wait, tried, tries))
 
     def on_tool_result(self, name: str, result: str, is_error: bool) -> None:
         if name == "update_todos" and not is_error:
@@ -851,30 +859,14 @@ class _Question(Prompt):
         raise _NotAChoice(error, value)
 
 
-def ask_permission(req: ApprovalRequest) -> str:
-    """Show what a tool wants to do and ask. Returns "yes", "no", "always" or
-    "project". No approval question has an answer by default: Enter alone is
-    not one, for any kind of request. What was typed before the question does
-    not answer it. Where the terminal can be read without line mode, so not on
-    Windows, neither does a line with anything right behind it, as in a paste:
-    only a line typed by itself is an answer. An input that is not a terminal
-    answers as it is written, and when it has ended the answer is no."""
-    console.print()
-    console.print(Panel(
-        Syntax(req.preview or " ", req.lexer, theme="ansi_dark", word_wrap=True),
-        title=f"[bold yellow]{escape(req.title)}[/bold yellow]",
-        border_style="yellow",
-    ))
-    if req.reason:
-        console.print(f"[dim]{escape(req.reason)}[/dim]")
-    choices = ["y", "n"]
-    label = "[bold yellow]Allow?[/bold yellow] y = yes, n = no"
-    if req.always_key:
-        choices += ["a", "p"]
-        label += (
-            f"\n  a = always allow {escape(req.always_label)} this session, "
-            "p = always in this project (saved)"
-        )
+def _letter(label: str, choices: list[str]) -> str:
+    """The letter the user types at an approval question. No such question has an
+    answer by default: Enter alone is not one, whatever it is about. What was typed
+    before the question does not answer it. Where the terminal can be read without
+    line mode, so not on Windows, neither does a line with anything right behind
+    it, as in a paste: only a line typed by itself is an answer. An input that is
+    not a terminal answers as it is written, and when it has ended the answer is
+    "n"."""
     try:
         while True:
             # The question is asked once the keyboard is quiet: what was typed before it, a paste
@@ -896,11 +888,48 @@ def ask_permission(req: ApprovalRequest) -> str:
                 continue
             followed = typed_ahead.keep_behind()
             if not followed:
-                break  # nothing right behind the answer: a person typed it
+                return answer  # nothing right behind the answer: a person typed it
             console.print(_NOT_AN_ANSWER[followed])
+    except KeyboardInterrupt:
+        console.print()  # the line of the question ends here
+        raise
     except EOFError:
-        return "no"
-    return {"y": "yes", "a": "always", "p": "project"}.get(answer, "no")
+        console.print()  # and here
+        return "n"
+
+
+def ask_permission(req: ApprovalRequest) -> str:
+    """Show what a tool wants to do and ask. Returns "yes", "no", "always" or
+    "project". What counts as an answer: see `_letter`."""
+    console.print()
+    console.print(Panel(
+        Syntax(req.preview or " ", req.lexer, theme="ansi_dark", word_wrap=True),
+        title=f"[bold yellow]{escape(req.title)}[/bold yellow]",
+        border_style="yellow",
+    ))
+    if req.reason:
+        console.print(f"[dim]{escape(req.reason)}[/dim]")
+    choices = ["y", "n"]
+    label = "[bold yellow]Allow?[/bold yellow] y = yes, n = no"
+    if req.always_key:
+        choices += ["a", "p"]
+        label += (
+            f"\n  a = always allow {escape(req.always_label)} this session, "
+            "p = always in this project (saved)"
+        )
+    return {"y": "yes", "a": "always", "p": "project"}.get(_letter(label, choices), "no")
+
+
+def ask_to_go_on(calls: int, more: int, usage: dict, cost: Optional[float] = None) -> bool:
+    """At the limit of model calls for one message, when the work is not finished: whether it goes
+    on for up to `more` calls. Each call sends the conversation again, so what the message has
+    used so far is shown. The answer is a letter, as for an approval."""
+    console.print()
+    print_warning(f"{calls} model calls for this message (max_turns), and the work is not finished.")
+    print_usage(usage, prefix="So far: ", cost=cost)
+    return _letter(
+        f"[bold yellow]Go on?[/bold yellow] y = yes, for up to {more} more model calls, n = no, stop here", ["y", "n"],
+    ) == "y"
 
 
 def print_todos(todos: list[dict]) -> None:
@@ -1052,6 +1081,9 @@ class SubagentEvents(AgentEvents):
 
     def on_compact(self, tokens_before: int, done: bool, reason: str = "") -> None:
         console.print(f"  [dim]│ {escape(compact_note(tokens_before, done, reason))}[/dim]")
+
+    def on_try_again(self, reason: str, wait: float, tried: int, tries: int) -> None:
+        console.print(f"  [dim]│ {escape(try_again_note(reason, wait, tried, tries))}[/dim]")
 
     def on_tool_call(self, name: str, tool_input: dict) -> None:
         console.print(f"  [dim]│ {escape(name)} {escape(_tool_summary(tool_input))}[/dim]")
@@ -1246,6 +1278,8 @@ def status_bar_text(
 
 
 def read_multiline_input(session: PromptSession) -> str:
+    """A text read line by line. The input line keeps each of them, and the @@ behind the last one:
+    the whole text is kept after them, so that the up-arrow key brings it back."""
     print_info("Multi-line mode. Finish with @@ on its own line (Ctrl+C cancels).")
     lines = []
     while True:
@@ -1257,7 +1291,10 @@ def read_multiline_input(session: PromptSession) -> str:
         if line.strip() == "@@":
             break
         lines.append(line)
-    return "\n".join(lines)
+    text = "\n".join(lines)
+    if text.strip():
+        session.history.append_string(text)
+    return text
 
 
 def load_file_content(path_str: str) -> Optional[tuple[str, str, str]]:

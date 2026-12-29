@@ -91,7 +91,8 @@ def transcript(messages: list[dict]) -> list[dict]:
                 parts.append(block["text"][:_TEXT_LIMIT])
             elif "toolUse" in block:
                 tu = block["toolUse"]
-                target = (tu.get("input") or {}).get("path") or (tu.get("input") or {}).get("command") or ""
+                given = tu.get("input") if isinstance(tu.get("input"), dict) else {}  # an older version kept any other
+                target = given.get("path") or given.get("command") or ""
                 parts.append(f"[tool: {tu.get('name', '?')} {str(target)[:120]}]".replace(" ]", "]"))
         if parts:
             out.append({"role": m.get("role", ""), "content": "\n".join(parts)})

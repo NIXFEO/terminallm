@@ -169,7 +169,7 @@ def kept_files() -> list[Path]:
     replaced = [*_saved_whole(), home / "mcp-tokens.json"]
     found = [home / "input_history", *(left for path in replaced for left in _temporaries(path))]
     try:
-        found += sorted((home / "logs").glob("mcp-*.log"))
+        found += sorted(log for name in ("mcp-*.log", "turns*.log") for log in (home / "logs").glob(name))
     except OSError:
         pass  # a folder that cannot be listed
     return replaced + found

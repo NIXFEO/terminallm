@@ -36,12 +36,28 @@ REAL_AWS_SESSION = BedrockClient._get_session
 DEFAULT_USAGE = {"inputTokens": 10, "outputTokens": 5}
 
 
+class Broken:
+    """A streamed answer that stops before its end: what came of it, then the error that the
+    connection raises where the next event is waited for (None: it is closed, and that is all)."""
+
+    def __init__(self, content=(), error=None):
+        self.content, self.error = content, error
+
+    def events(self):
+        for event in _events(self.content, "end_turn", {}):
+            if "messageStop" in event:
+                break
+            yield event
+        if self.error is not None:
+            raise self.error
+
+
 class FakeRuntime:
     """Stands in for the boto3 bedrock-runtime client. No network.
 
     `script` is a list of responses, consumed one per model call. Each item is
     either (content_blocks, stop_reason), optionally followed by the usage to
-    report, or an exception instance to raise.
+    report, or an exception instance to raise, or a Broken answer (streamed only).
     """
 
     def __init__(self, script):
@@ -54,6 +70,8 @@ class FakeRuntime:
         item = self.script.pop(0)
         if isinstance(item, BaseException):
             raise item
+        if isinstance(item, Broken):
+            return item, None, None
         content, stop_reason, *usage = item
         return content, stop_reason, (usage[0] if usage else dict(DEFAULT_USAGE))
 
@@ -67,6 +85,8 @@ class FakeRuntime:
 
     def converse_stream(self, **kwargs):
         content, stop_reason, usage = self._next(kwargs)
+        if isinstance(content, Broken):
+            return {"stream": content.events()}
         return {"stream": list(_events(content, stop_reason, usage))}
 
 

@@ -15,8 +15,8 @@ from rich.console import Console
 from rich.prompt import Prompt
 from rich.text import Text
 
-from . import __version__, export, hooks, memory, pricing, ui
-from .agent import Agent, AgentEvents, CompactError, TurnResult
+from . import __version__, export, hooks, memory, pricing, turnlog, ui
+from .agent import USAGE_KEYS, Agent, AgentEvents, CompactError, TurnResult
 from .bedrock import PROFILE_IS_A_NAME, BedrockClient, describe_error, profiles_found, visible_text
 from .config import (
     DEFAULT_CONFIG,
@@ -129,6 +129,7 @@ class AppState:
         self.recording = False  # an interactive session is recorded as it goes; the print mode records none
         self.on_record = False  # it has a record in the project's memory
         self.unrecorded = False  # its record could not be written when it ended
+        self.log_failed = False  # the log of the turns could not be written: that was said
         self.memory_context = memory.build_memory_context(str(self.workdir)) if self.memory_enabled else ""
         # The conversation in progress is saved under an id of its own, so that
         # several of them can be kept for this folder (--continue, /resume).
@@ -212,7 +213,6 @@ class AppState:
                 except KeyboardInterrupt:
                     # This question comes before the first input line, where no turn is there to
                     # be interrupted: Ctrl+C refuses the server, as the end of input does.
-                    ui.console.print()  # the line of the question ends here
                     allowed = False
                 if not allowed:
                     notes.append(f"MCP server '{cfg.name}' from .mcp.json was not started (not approved).")
@@ -273,6 +273,7 @@ class AppState:
             max_turns=min(25, self.agent.max_turns), streaming=False,
         )
         sub.compact_threshold = self.agent.compact_threshold
+        sub.within_a_turn = True
         system = build_system_prompt(
             workdir=self.workdir, tools_enabled=True, skills_index=self.skills.index(),
             instructions=self.instructions, plan_mode=self.permissions.plan_mode, subagent=True,
@@ -280,12 +281,19 @@ class AppState:
         try:
             result = sub.send(task, system=system, events=self.sub_events)
         finally:
+            # What it used counts for the message it works for: the figures under the answer, at
+            # the limit of model calls and in the log are those of the whole work.
+            turn = self.agent.turn
             for key, n in sub.total_usage.items():
-                self.agent.total_usage[key] = self.agent.total_usage.get(key, 0) + n
+                for usage in (self.agent.total_usage, turn.usage):
+                    usage[key] = usage.get(key, 0) + n
             for model, usage in sub.usage_by_model.items():
                 merged = self.agent.usage_by_model.setdefault(model, {})
                 for key, n in usage.items():
                     merged[key] = merged.get(key, 0) + n
+            if sub.turn.tries_again:
+                turn.tries_again += sub.turn.tries_again
+                turn.again_after = sub.turn.again_after
         report = result.text.strip() or "(the sub-agent returned no text)"
         if result.hit_turn_limit:
             report += "\n\n[The sub-agent stopped at its step limit; this report may be incomplete.]"
@@ -494,8 +502,64 @@ class AppState:
             return False
         return True
 
+    def log_turn(self, started: float, failure: Optional[BaseException]) -> None:
+        """Add to the log of the turns how the one that was in progress ended. Only for an
+        interactive session with memory on: with memory off nothing is kept of a session,
+        and the print mode says how it ended where it runs. A line that cannot be
+        written stops nothing, and is said once in a session."""
+        if not (self.recording and self.memory_enabled):
+            return
+        turn = self.agent.turn
+        if isinstance(failure, KeyboardInterrupt):
+            end, why = "interrupted", {}
+        elif failure is not None:
+            end, why = "error", turnlog.about(failure)
+        else:
+            end = "limit" if turn.hit_turn_limit else turn.stop_reason or "unknown"
+            why = {} if turn.text.strip() else {"text": "none"}
+        tokens = {key: int(turn.usage.get(key, 0) or 0) for key in USAGE_KEYS}
+        try:
+            turnlog.write(
+                end, **why, calls=turn.model_calls,
+                seconds=max(0, round(time.time() - started)),  # the clock of the machine can be set back meanwhile
+                tokens_in=sum(tokens.values()) - tokens["outputTokens"], tokens_out=tokens["outputTokens"],
+                tries_again=turn.tries_again, after=turn.again_after, went_on=turn.went_on,
+                compactions=turn.compactions, model=self.client.model_id, conversation=self.conversation_id,
+                version=__version__,
+            )
+        except OSError as e:
+            if not self.log_failed:
+                ui.print_warning(
+                    f"The log of how messages end could not be written in {turnlog.log_file()}: {e.strerror or e}"
+                )
+            self.log_failed = True
+
 
 # ── Sending a message ────────────────────────────────────────────────────────
+
+# What Bedrock gives as the reason for the end of an answer, when the model was not done.
+ENDED_EARLY = {
+    "max_tokens": "Response cut off at the output limit. Raise it with /tokens <n>.",
+    "model_context_window_exceeded": (
+        "The conversation is too long for this model, and its answer was cut off. /compact shortens it; "
+        "then send another message to let it continue."
+    ),
+    "tool_use": (  # as the end of a turn: the call would have been run, and the turn gone on
+        "The model ended its answer to call a tool, and there was no call to run. "
+        "Send another message to let it continue."
+    ),
+    "malformed_tool_use": (
+        "The model wrote a tool call that cannot be read, and its answer ended there. "
+        "Send another message to let it continue."
+    ),
+    "malformed_model_output": (
+        "The model wrote something that cannot be read, and its answer ended there. "
+        "Send another message to let it continue."
+    ),
+    "guardrail_intervened": "A Bedrock guardrail stopped this answer.",
+    "content_filtered": "Bedrock's content filter stopped this answer.",
+}
+
 
 def _describe(e: BaseException, state: AppState) -> str:
     return describe_error(e, state.client.model_id, str(state.cfg.get("region")), state.client.profile or "")
@@ -510,11 +574,11 @@ def compact(state: AppState, focus: str = "", automatic: bool = False) -> bool:
     except KeyboardInterrupt:
         ui.print_warning("Compaction cancelled; the conversation is unchanged.")
         return False
-    except (ClientError, BotoCoreError) as e:
-        ui.print_warning(f"Compaction failed; the conversation is unchanged. {_describe(e, state)}")
-        return False
     except CompactError as e:
         ui.print_warning(f"Compaction failed; the conversation is unchanged. {e}")
+        return False
+    except Exception as e:  # noqa: BLE001 - as in send: whatever stops it, the session goes on
+        ui.print_warning(f"Compaction failed; the conversation is unchanged. {_describe(e, state)}")
         return False
     finally:
         show_client_notices(state)
@@ -635,15 +699,19 @@ def send(
     state.toolbox.changes.begin_turn(state.conversation_id)
     before = list(state.agent.messages)
     result: Optional[TurnResult] = None
+    started, failure = time.time(), None
+    state.agent.turn = TurnResult()  # until the agent begins this one, no other turn is told in its place
     try:
         result = state.agent.send(
             text, system=state.build_system(), events=events, use_tools=state.tools_enabled,
             attachments=attachments,
         )
-    except KeyboardInterrupt:
+    except KeyboardInterrupt as e:
+        failure = e
         state.last_error, state.interrupted = "Interrupted.", True
         ui.print_warning(state.last_error)
-    except (ClientError, BotoCoreError) as e:
+    except Exception as e:  # noqa: BLE001 - whatever stops a turn, the session and what was done go on
+        failure = e
         state.last_error = _describe(e, state)
         ui.print_error(state.last_error)
     finally:
@@ -665,19 +733,33 @@ def send(
         if kept:
             state.record_session()  # the session is in the project's memory from its first turn on
         show_client_notices(state)
+        state.log_turn(started, failure)
     if result is None:
         return None
 
-    if not result.text.strip():
-        ui.print_warning("The model returned no text.")
-    if result.stop_reason == "max_tokens":
-        ui.print_warning("Response cut off at the output limit. Raise it with /tokens <n>.")
     if result.hit_turn_limit:
         ui.print_warning(
-            f"Stopped after {state.agent.max_turns} model calls (max_turns). "
+            f"Stopped after {result.model_calls} model calls (max_turns). "
             "Send another message to let it continue."
         )
+        return result
+    if not result.text.strip():
+        ui.print_warning("The model returned no text.")
+    if result.stop_reason in ENDED_EARLY:
+        ui.print_warning(ENDED_EARLY[result.stop_reason])
+    elif result.stop_reason not in ("end_turn", "stop_sequence", ""):  # one that is not known here yet
+        ui.print_warning(f"Bedrock ended this answer early ({result.stop_reason}).")
     return result
+
+
+def may_go_on(state: AppState, result: TurnResult) -> bool:
+    """At the limit of model calls for one message, in an interactive session: the user says. When
+    the input is not a terminal, what comes next in it is a message, not an answer."""
+    if not sys.stdin.isatty():
+        return False
+    price = state.prices.get(state.client.model_id)
+    cost = pricing.cost(result.usage, price) if price else None
+    return ui.ask_to_go_on(result.model_calls, state.agent.max_turns, result.usage, cost)
 
 
 # ── Slash commands ───────────────────────────────────────────────────────────
@@ -1006,12 +1088,16 @@ def run_turn(text: str, state: AppState, events: AgentEvents) -> None:
     text, attached, images = state.toolbox.expand_mentions(text)
     for path in attached:
         ui.print_info(f"Attached {path}")
-    ui.console.print(f"[bold cyan]● {state.cfg['model_id']}[/bold cyan]")
+    ui.console.print(Text(f"● {state.cfg['model_id']}", style="bold cyan"))  # as text: a name is shown as it is
     result = send(text, state, events, attachments=images)
     state.ended_well = ended_normally(result)
     if result is not None:
         price = state.prices.get(state.client.model_id)
         ui.print_usage(result.usage, cost=pricing.cost(result.usage, price) if price else None)
+    elif state.agent.turn.model_calls and not state.interrupted:
+        ui.print_info("What was done before that is kept: send another message to let it continue.")
+    elif not state.interrupted:
+        ui.print_info("Your message got no answer and is not kept: send it again (the up-arrow key brings it back).")
     ui.console.print()
 
 
@@ -1031,6 +1117,7 @@ def run_interactive(
         )
         state = AppState(saved_cfg, overrides, Path.cwd(), permissions, resume=resume and not pick, plan=plan)
         state.recording = True
+        state.agent.may_go_on = lambda result: may_go_on(state, result)
         state.toolbox.on_todos = ui.print_todos
         state.sub_events = ui.SubagentEvents()
         events = ui.TerminalEvents()
@@ -1093,15 +1180,19 @@ def run_interactive(
             user_input = ui.typed_ahead.first_line(user_input).strip()
             if not user_input:
                 continue
-            if user_input == "/paste":
-                pasted = ui.read_multiline_input(prompt_session)
-                if pasted.strip():
-                    run_turn(pasted, state, events)
-            elif user_input.startswith("/"):
-                if not handle_command(user_input, state, events):
-                    break
-            else:
-                run_turn(user_input, state, events)
+            try:
+                if user_input == "/paste":
+                    pasted = ui.read_multiline_input(prompt_session)
+                    if pasted.strip():
+                        run_turn(pasted, state, events)
+                elif user_input.startswith("/"):
+                    if not handle_command(user_input, state, events):
+                        break
+                else:
+                    run_turn(user_input, state, events)
+            except Exception as e:  # noqa: BLE001 - a command that fails, or what goes round a turn, ends no session
+                state.ended_well = False
+                ui.print_error(_describe(e, state))
     finally:
         if state.unsaved:
             state.checkpoint()  # a save is owed to the conversation on screen: the last occasion
@@ -1152,8 +1243,14 @@ class PrintEvents(AgentEvents):
         self.show_text = show_text
 
     def on_compact(self, tokens_before: int, done: bool, reason: str = "") -> None:
-        who = self.prefix if self.prefix != "[tool] " else ""  # only a sub-agent needs naming
-        ui.print_info(who + ui.compact_note(tokens_before, done, reason))
+        ui.print_info(self._who() + ui.compact_note(tokens_before, done, reason))
+
+    def on_try_again(self, reason: str, wait: float, tried: int, tries: int) -> None:
+        self._text = ""  # what came of a broken answer does not go to stdout: the whole one is asked for
+        ui.print_warning(self._who() + ui.try_again_note(reason, wait, tried, tries))
+
+    def _who(self) -> str:
+        return self.prefix if self.prefix != "[tool] " else ""  # only a sub-agent needs naming
 
     def on_stream_start(self) -> None:
         self._text = ""
@@ -1163,7 +1260,8 @@ class PrintEvents(AgentEvents):
 
     def on_stream_end(self) -> None:
         shown = visible_text(self._text).strip()
-        if self.show_text and shown:
+        # Nor does what came of an answer that an error stops for good: that error passes here, on its way out.
+        if self.show_text and shown and not isinstance(sys.exception(), Exception):
             print(shown, flush=True)
         self._text = ""
 

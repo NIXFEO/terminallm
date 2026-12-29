@@ -9,6 +9,7 @@ import time
 
 import pytest
 from botocore.exceptions import ClientError
+from prompt_toolkit.history import InMemoryHistory
 from rich.console import Console
 from rich.prompt import Prompt
 
@@ -743,10 +744,11 @@ def test_the_real_input_line_sends_a_line_typed_ahead(tmp_path, term, collected,
 # ── The session ──────────────────────────────────────────────────────────────
 
 class InputLine:
-    """Stands in for the prompt: what the user does at each input line, and what each one held."""
+    """Stands in for the prompt: what the user does at each input line, and what each one held. Its
+    history has only what the tool adds to it: the real prompt adds each line itself."""
 
     def __init__(self, *lines):
-        self.lines, self.held, self.sent_by_itself = list(lines), [], []
+        self.lines, self.held, self.sent_by_itself, self.history = list(lines), [], [], InMemoryHistory()
 
     def prompt(self, *args, default="", accept_default=False, **kwargs):
         self.held.append(default)
@@ -926,6 +928,35 @@ def test_nothing_is_sent_by_itself_after_an_answer_that_did_not_end_normally(
     )
     assert received == ["first message"] and line.held == ["", "now commit it"] and line.sent_by_itself == []
     assert "the answer before it did not end normally" in said
+
+
+def test_nor_after_a_command_that_failed(monkeypatch, make_client, tmp_path):
+    monkeypatch.setattr(ui, "print_usage", lambda *a, **how: 1 / 0)
+    line = InputLine("/usage")
+    received, said, _ = session(monkeypatch, make_client, tmp_path, [ANSWER], line, ["", "now commit it\n"])
+    assert "Unexpected error (ZeroDivisionError): division by zero" in said
+    assert received == [] and line.held == ["", "now commit it"] and line.sent_by_itself == []
+
+
+@pytest.mark.parametrize("answer, calls", [("y", 2), ("n", 1)])
+@pytest.mark.parametrize("typed, waits, told", [
+    ("y\n", "", "What you typed before this question was discarded."),
+    ("and the tests\n", "and the tests", "not its answer, kept for the input line: and the tests"),
+])
+def test_what_was_typed_before_the_question_of_the_step_limit_is_not_its_answer(
+    monkeypatch, make_client, tmp_path, answer, calls, typed, waits, told,
+):
+    """Neither to go on nor to stop, as at an approval. A message waits in the input line, whatever is answered."""
+    monkeypatch.setattr(sys, "stdin", Keyboard(""))
+    left = answering(monkeypatch, answer)
+    line = InputLine("first message")
+    received, said, state = session(
+        monkeypatch, make_client, tmp_path, [([tool_use("list_dir", {"path": "."})], "tool_use"), ANSWER], line,
+        # at start-up; before the question; right behind its answer; after the turn
+        ["", typed, "", ""], max_turns=1,
+    )
+    assert left == [] and state.agent.turn.model_calls == calls and received == ["first message"]
+    assert told in said and line.held == ["", waits] and line.sent_by_itself == []
 
 
 def test_the_turn_after_a_failed_one_sends_again(monkeypatch, make_client, tmp_path):

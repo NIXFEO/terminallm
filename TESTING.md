@@ -138,6 +138,18 @@ terminallm
 | `Fetch http://localhost:8080` | Refused as a non-public address, with no approval prompt |
 | `Use a sub-agent to find where add is defined` | A `run_subagent` line, indented tool calls, then a short report |
 
+### When the work stops before its end
+
+Quit, set `"max_turns": 2` in `~/.terminallm/config.json`, and make three small files: `for n in 1 2 3; do echo "word $n" > w$n.txt; done`.
+
+| Try | Expect |
+|---|---|
+| `Read w1.txt, then w2.txt, then w3.txt, one tool call per message, then give me the three words` | After two reads: `2 model calls for this message (max_turns), and the work is not finished.`, the tokens so far, and `Go on?`. Enter alone: told that it is not an answer, and asked again. `y`: the third file is read and the answer comes |
+| `/clear`, then the same again, with `n` | `Stopped after 2 model calls (max_turns)`; `continue` as the next message finishes the work |
+| Put `max_turns` back to 50, restart, ask for a very long essay, and turn the network off while it is being written; turn it on again within half a minute | The whole essay in the end. Either it simply goes on, when the connection outlived the pause; or a line says that the answer stopped before its end, with `Asking again in 2 s (1 of 3).`, and the essay is written again. That line can take up to five minutes to come, when nothing tells the machine that the connection is lost |
+| The same, but leave the network off | After the last try, the reason, and the input line: the session is still there. With the network back, a message is answered |
+| `tail -n 6 ~/.terminallm/logs/turns.log` | One line for each of these messages (`end=end_turn` with `went_on=1`, `end=limit`, `tries_again=`, `end=error`), and nothing of what was said |
+
 ### MCP
 
 Put a server you trust in `~/.terminallm/mcp.json` (format in the README), restart.

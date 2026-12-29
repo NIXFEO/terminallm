@@ -225,8 +225,7 @@ def test_ctrl_c_at_the_question_about_a_project_server_refuses_that_server(monke
     the server asked about is not started, nothing is raised and no rule is kept. What the question
     had kept for the input line still waits for it."""
     (tmp_path / ".mcp.json").write_text(json.dumps({"mcpServers": {"demo": demo_entry()}}))
-    shown = io.StringIO()
-    monkeypatch.setattr(ui, "console", Console(file=shown, width=200))
+    monkeypatch.setattr(ui, "console", Console(file=io.StringIO(), width=200))
     asked = []
 
     def prompt(req):
@@ -239,8 +238,8 @@ def test_ctrl_c_at_the_question_about_a_project_server_refuses_that_server(monke
     assert start_with_ctrl_c_pressed(state) == ["MCP server 'demo' from .mcp.json was not started (not approved)."]
     assert state.mcp is None and len(asked) == 1 and "'demo'" in asked[0]
     assert permissions.always == set() and PermissionStore(tmp_path).load() == set()
-    assert shown.getvalue() == "\n"  # the line of the question is ended: what is printed next begins a line
     assert ui.typed_ahead.kept == "typed before the question"
+    assert ui.console.file.getvalue() == ""  # the question ends its line itself (ui._letter): not a second time here
 
 
 def test_ctrl_c_at_the_question_about_one_project_server_leaves_the_others_to_their_own_answer(monkeypatch, tmp_path):

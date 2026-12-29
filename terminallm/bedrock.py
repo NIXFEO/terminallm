@@ -19,6 +19,8 @@ from botocore.config import Config
 from botocore.exceptions import (
     BotoCoreError,
     ClientError,
+    ConnectionClosedError,
+    EventStreamError,
     MissingDependencyException,
     NoCredentialsError,
     ProfileNotFound,
@@ -26,8 +28,19 @@ from botocore.exceptions import (
     TokenRetrievalError,
     UnauthorizedSSOTokenError,
 )
+from botocore.exceptions import ConnectionError as NotConnected
+from urllib3.exceptions import HTTPError
 
 from .config import DEFAULT_MODEL, DEFAULT_REGION
+
+READ_TIMEOUT = 300  # seconds without anything from Bedrock before a request, or an answer begun, is given up
+
+# What Bedrock says when it does not answer now and may a little later. The AWS library asks again
+# by itself, but only for some seconds. The same refusal can come under another name, or without
+# one, from a proxy or from what stands in front of the service: its HTTP status is then what says
+# it. Not 504: something waited for the answer already, and would wait as long again.
+NOT_NOW = ("ThrottlingException", "ServiceUnavailableException", "InternalServerException", "ModelNotReadyException")
+NOT_NOW_STATUS = (429, 500, 502, 503)
 
 CREDENTIALS_HELP = (
     "No AWS credentials found. TerminaLLM uses the standard AWS credential chain:\n"
@@ -90,6 +103,83 @@ class ModelResponse:
         return "".join(b["text"] for b in self.content if "text" in b)
 
 
+class BrokenAnswer(BotoCoreError):
+    """An answer that stopped before its end. None of it is used: a tool call may lack half of
+    its arguments, a sentence its last words. `kind` names what stopped it, and `silent` says
+    that nothing broke: Bedrock sent nothing any more."""
+
+    fmt = "The answer of the model stopped before its end: {reason}"
+
+    def __init__(self, reason: str, kind: str, silent: bool = False) -> None:
+        super().__init__(reason=reason)
+        self.kind, self.silent = kind, silent
+
+    @classmethod
+    def by(cls, error: Exception) -> "BrokenAnswer":
+        """What stopped the events of an answer, said for the user."""
+        kind = type(error).__name__
+        if isinstance(error, StopIteration):
+            return cls("the connection was closed", "NoEnd")
+        if isinstance(error, EventStreamError):
+            kind = _code(error)
+            message = error.response.get("Error", {}).get("Message")
+            return cls(f"Bedrock gave it up ({kind}: {message})" if message else f"Bedrock gave it up ({kind})", kind)
+        if "Timeout" in kind:
+            return cls(f"nothing came for {READ_TIMEOUT // 60} minutes", kind, silent=True)
+        return cls(f"the connection was cut ({kind})", kind)
+
+
+def _code(error: ClientError) -> str:
+    return str(error.response.get("Error", {}).get("Code") or "Unknown")
+
+
+def _arriving(stream):
+    """The events of an answer, as they arrive. When they stop before the answer has ended, a
+    BrokenAnswer says so.
+
+    For an answer that is not streamed, the AWS library turns the errors of the connection into
+    its own. For a streamed one it lets those of the library below it through, and says nothing
+    of a stream that is closed too early. So whatever goes wrong here while the next event is
+    waited for is the connection's, or Bedrock's. An error of whoever is given the events is not
+    raised here, and goes its own way.
+
+    However it ends, Ctrl+C included, the stream is closed, and with it a connection that still
+    waits for the rest of the answer. The AWS library leaves it open for as long as Python keeps
+    the stream in memory."""
+    events, ended = iter(stream), False
+    try:
+        while True:
+            try:
+                event = next(events)
+            except Exception as e:  # noqa: BLE001 - see above
+                if ended:
+                    return  # the answer came whole: at most the count of its tokens is missing
+                if isinstance(e, EventStreamError) and _code(e) == "validationException":
+                    raise  # it is the request that is refused, and it would be again
+                raise BrokenAnswer.by(e) from e
+            ended = ended or "messageStop" in event or "metadata" in event
+            yield event
+    finally:
+        if hasattr(stream, "close"):
+            stream.close()
+
+
+def passing(error: Exception) -> Optional[tuple[str, str]]:
+    """For an error that the same request may not meet a little later: what to tell the user, and
+    its kind. The answer broke off, Bedrock could not be reached (by itself or through a proxy), or
+    it says that it does not answer now. None for any other error."""
+    if isinstance(error, BrokenAnswer):
+        return str(error), error.kind
+    if isinstance(error, (NotConnected, ConnectionClosedError)):
+        kind = type(error).__name__
+        return f"Bedrock cannot be reached ({kind})", kind
+    if isinstance(error, ClientError):
+        code, status = _code(error), error.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+        if code in NOT_NOW or status in NOT_NOW_STATUS:
+            return f"Bedrock does not answer now ({code})", code
+    return None
+
+
 def rejects_cache_point(exc: ClientError) -> bool:
     """True when Bedrock refused a request because of its cachePoint blocks.
 
@@ -99,7 +189,7 @@ def rejects_cache_point(exc: ClientError) -> bool:
     and, for other model families, an AccessDeniedException saying the request
     "did not allow prompt caching"."""
     err = exc.response.get("Error", {})
-    code, message = err.get("Code"), err.get("Message", "").lower()
+    code, message = err.get("Code"), (err.get("Message") or "").lower()
     if code == "ValidationException":
         return "cachepoint" in message or "#/toolconfig/tools" in message
     return code == "AccessDeniedException" and "prompt caching" in message
@@ -186,7 +276,7 @@ class BedrockClient:
                 region_name=self.region or session.region_name or DEFAULT_REGION,
                 config=Config(
                     retries={"max_attempts": 4, "mode": "adaptive"},
-                    read_timeout=300,
+                    read_timeout=READ_TIMEOUT,
                 ),
             )
         return self._client
@@ -201,6 +291,8 @@ class BedrockClient:
             return False, describe_error(e)
         except BotoCoreError as e:
             return False, str(e)
+        except Exception as e:  # noqa: BLE001 - a profile can name a program to run: the library lets its errors through
+            return False, describe_error(e)
         if creds is None:
             return False, CREDENTIALS_HELP
         return True, getattr(creds, "method", "") or "credentials found"
@@ -264,7 +356,12 @@ class BedrockClient:
         max_tokens: Optional[int] = None,
     ) -> ModelResponse:
         resp = self._call("converse", messages, system, tool_specs, max_tokens)
-        content = resp.get("output", {}).get("message", {}).get("content", [])
+        if "output" not in resp:  # closed within its headers, which the AWS library takes for an answer without a word
+            raise BrokenAnswer("the connection was closed", "NoEnd")
+        content = resp["output"].get("message", {}).get("content", [])
+        for block in content:
+            if "toolUse" in block and not isinstance(block["toolUse"].get("input"), dict):
+                block["toolUse"]["input"] = {}  # as in _finish_block: the tool reports the error
         return ModelResponse(
             content=clean_content(content),
             stop_reason=resp.get("stopReason", ""),
@@ -279,13 +376,17 @@ class BedrockClient:
         on_text: Optional[Callable[[str], None]] = None,
     ) -> ModelResponse:
         """Stream a response, calling on_text for each text chunk, and return
-        the fully assembled message (text, tool use and reasoning blocks)."""
-        resp = self._call("converse_stream", messages, system, tool_specs)
+        the fully assembled message (text, tool use and reasoning blocks).
+        Raises BrokenAnswer when it stops before its end."""
+        try:
+            resp = self._call("converse_stream", messages, system, tool_specs)
+        except HTTPError as e:  # a refusal cut while its text was read: the AWS library lets this through as well
+            raise BrokenAnswer.by(e) from e
         blocks: dict[int, dict] = {}
         stop_reason = ""
         usage: dict = {}
 
-        for event in resp.get("stream") or []:
+        for event in _arriving(resp.get("stream") or []):
             if "contentBlockStart" in event:
                 ev = event["contentBlockStart"]
                 tool = ev.get("start", {}).get("toolUse")
@@ -531,9 +632,12 @@ def describe_error(exc: BaseException, model_id: str = "", region: str = "", pro
         return _component_missing(exc)
     if _needs_a_sign_in(exc):
         return _sign_in_needed(exc, profile)
+    if isinstance(exc, BrokenAnswer):
+        return f"{exc}. Try again in a moment."
     if isinstance(exc, ClientError):
         err = exc.response.get("Error", {})
-        code, msg = err.get("Code", "Unknown"), err.get("Message", "")
+        code, msg = _code(exc), err.get("Message") or ""
+        code = code[0].upper() + code[1:]  # one that comes in the middle of an answer starts with a small letter
         if code in ("ThrottlingException", "TooManyRequestsException", "ServiceQuotaExceededException"):
             return f"Throttled by Bedrock ({code}). Wait a few seconds and retry. {msg}"
         if code == "AccessDeniedException" and "bedrock:List" in msg:
@@ -615,4 +719,4 @@ def describe_error(exc: BaseException, model_id: str = "", region: str = "", pro
         return f"AWS error ({code}): {msg}"
     if isinstance(exc, BotoCoreError):
         return f"AWS client error: {exc}"
-    return f"Unexpected error: {exc}"
+    return f"Unexpected error ({type(exc).__name__}): {exc}"
