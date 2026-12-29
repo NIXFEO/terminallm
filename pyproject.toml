@@ -38,6 +38,7 @@ tllm = "terminallm.__main__:main"
 
 [project.urls]
 Homepage = "https://terminallm.com"
+Documentation = "https://terminallm.com/docs/"
 Repository = "https://github.com/nixfeo-root/terminallm"
 Issues = "https://github.com/nixfeo-root/terminallm/issues"
 
